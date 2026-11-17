@@ -1,3 +1,4 @@
+mod account_events;
 mod accounts;
 mod audit_logs;
 mod bots;
@@ -8,6 +9,7 @@ mod channels;
 mod discover;
 mod embeds;
 mod emojis;
+mod entitlements;
 mod files;
 mod messages;
 mod mfa_tickets;
@@ -20,6 +22,7 @@ mod sessions;
 mod user_settings;
 mod users;
 
+pub use account_events::*;
 pub use accounts::*;
 pub use audit_logs::*;
 pub use bots::*;
@@ -30,6 +33,7 @@ pub use channels::*;
 pub use discover::*;
 pub use embeds::*;
 pub use emojis::*;
+pub use entitlements::*;
 pub use files::*;
 pub use messages::*;
 pub use mfa_tickets::*;

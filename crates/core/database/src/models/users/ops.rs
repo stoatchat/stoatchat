@@ -1,6 +1,6 @@
 use revolt_result::Result;
 
-use crate::{FieldsUser, PartialUser, RelationshipStatus, User};
+use crate::{Entitlement, FieldsUser, PartialUser, RelationshipStatus, User};
 
 #[cfg(feature = "mongodb")]
 mod mongodb;
@@ -52,6 +52,14 @@ pub trait AbstractUsers: Sync + Send {
 
     /// Remove relationship with another user
     async fn pull_relationship(&self, user_id: &str, target_id: &str) -> Result<()>;
+
+    /// Set an entitlement on a user, replacing any entry with the same key
+    ///
+    /// The write only applies if its revision is greater than the stored revision
+    /// from the same issuer. A different issuer always replaces the entry.
+    /// Returns the entitlement stored for this key after the call.
+    async fn set_user_entitlement(&self, id: &str, entitlement: &Entitlement)
+        -> Result<Entitlement>;
 
     /// Delete a user by their id
     async fn delete_user(&self, id: &str) -> Result<()>;

@@ -1292,6 +1292,7 @@ impl From<User> for crate::User {
             bot: value.bot.map(Into::into),
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
+            entitlements: None,
         }
     }
 }
@@ -1374,6 +1375,18 @@ impl From<crate::Relationship> for Relationship {
         Self {
             user_id: value.id,
             status: value.status.into(),
+        }
+    }
+}
+
+impl From<crate::Entitlement> for Entitlement {
+    fn from(value: crate::Entitlement) -> Self {
+        Self {
+            key: value.key,
+            expires_at: value.expires_at,
+            revision: value.revision,
+            source: value.source,
+            since: value.since,
         }
     }
 }

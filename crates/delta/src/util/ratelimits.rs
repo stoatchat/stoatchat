@@ -44,6 +44,7 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
                     }
                 }
                 ("swagger", _, _) => ("swagger", None),
+                ("internal", _, _) => ("internal", None),
                 ("safety", Some("report"), _) => ("safety_report", Some("report")),
                 ("safety", _, _) => ("safety", None),
                 _ => ("any_dlta", None),
@@ -65,6 +66,7 @@ impl<'a> RatelimitResolver<Request<'a>> for DeltaRatelimits {
             "auth_delete" => 255,
             "default_avatar" => 255,
             "swagger" => 100,
+            "internal" => 255,
             "safety" => 15,
             "safety_report" => 3,
             _ => 20,

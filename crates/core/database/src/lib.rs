@@ -220,7 +220,9 @@ pub mod events;
 pub mod tasks;
 
 mod amqp;
-pub use amqp::amqp::{AMQP, AMQP_CONNECT_TIMEOUT, amqp_connection_properties};
+pub use amqp::amqp::{
+    AMQP, AMQP_CONNECT_TIMEOUT, amqp_connection_properties, publish_account_event,
+};
 
 #[cfg(feature = "voice")]
 pub mod voice;

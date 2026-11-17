@@ -1,4 +1,4 @@
-use std::{collections::HashSet, str::FromStr, time::Duration};
+use std::{collections::HashSet, str::FromStr, sync::OnceLock, time::Duration};
 
 use crate::{
     events::client::EventV1,
@@ -12,11 +12,45 @@ use once_cell::sync::Lazy;
 use rand::seq::SliceRandom;
 use regex::{Regex, RegexBuilder};
 use revolt_config::{config, FeaturesLimits};
-use revolt_models::v0::{self, UserBadges, UserFlags};
+use revolt_models::v0::{self, EntitlementKey, UserBadges, UserFlags};
 use revolt_presence::filter_online;
 use revolt_result::{create_error, Result};
 use serde_json::json;
 use ulid::Ulid;
+
+/// The 31st of December 9999
+const FOREVER: Timestamp =
+    Timestamp::UNIX_EPOCH.saturating_add(iso8601_timestamp::Duration::days(2_932_896));
+
+/// Entitlement keys granted through `api.entitlements.grant_to_everyone`
+/// Cached here because it is possible immutable data on a hot path.
+/// This assumes the config will not change while running
+/// (there is currently no mechanism for doing so, so this is a relatively safe bet).
+async fn granted_to_everyone() -> &'static [EntitlementKey] {
+    static GRANTED: OnceLock<Vec<EntitlementKey>> = OnceLock::new();
+    if let Some(keys) = GRANTED.get() {
+        return keys;
+    }
+
+    let config = config().await;
+    let keys = config
+        .api
+        .entitlements
+        .grant_to_everyone
+        .iter()
+        .filter_map(|id| {
+            let key = EntitlementKey::from_id(id);
+            if key.is_none() {
+                log::warn!(
+                    "Ignoring unknown entitlement {id} in api.entitlements.grant_to_everyone"
+                );
+            }
+            key
+        })
+        .collect();
+
+    GRANTED.get_or_init(|| keys)
+}
 
 auto_derived_partial!(
     /// # User
@@ -66,6 +100,10 @@ auto_derived_partial!(
         pub suspended_until: Option<Timestamp>,
         /// Last acknowledged policy change
         pub last_acknowledged_policy_change: Timestamp,
+
+        /// Entitlements granted by external issuers
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub entitlements: Option<Vec<Entitlement>>,
     },
     "PartialUser"
 );
@@ -102,6 +140,22 @@ auto_derived!(
         #[serde(rename = "_id")]
         pub id: String,
         pub status: RelationshipStatus,
+    }
+
+    /// Entitlement granted to a user by an external issuer
+    pub struct Entitlement {
+        /// Entitlement key
+        pub key: EntitlementKey,
+        /// Time at which this entitlement stops granting access
+        pub expires_at: Timestamp,
+        /// Revision of this entitlement, only ever increases
+        pub revision: i64,
+        /// Name of the issuer that last set this entitlement
+        pub source: String,
+        /// Start of the holder's current streak of access
+        pub since: Timestamp,
+        /// Time at which this entitlement was last set
+        pub updated_at: Timestamp,
     }
 
     /// Presence status
@@ -204,6 +258,7 @@ impl Default for User {
             bot: Default::default(),
             suspended_until: Default::default(),
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
+            entitlements: Default::default(),
         }
     }
 }
@@ -254,6 +309,56 @@ impl User {
         } else {
             config.features.limits.default
         }
+    }
+
+    /// Entitlements this user currently holds
+    ///
+    /// Includes entitlements granted to everyone through the config,
+    /// unless one with the same key is stored on the user,
+    /// in which case db takes precedence.
+    pub async fn active_entitlements(&self) -> Vec<Entitlement> {
+        let now = Timestamp::now_utc();
+        let mut active: Vec<Entitlement> = self
+            .entitlements
+            .iter()
+            .flatten()
+            .filter(|entitlement| entitlement.expires_at > now)
+            .cloned()
+            .collect();
+
+        for &key in granted_to_everyone().await {
+            if active.iter().any(|entitlement| entitlement.key == key) {
+                continue;
+            }
+
+            let created_at: Timestamp = Ulid::from_str(&self.id)
+                .map(|id| id.datetime().into())
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+
+            active.push(Entitlement {
+                key,
+                expires_at: FOREVER,
+                revision: 0,
+                source: "config".to_string(),
+                since: created_at,
+                updated_at: created_at,
+            });
+        }
+
+        active
+    }
+
+    /// Check whether this user currently holds an entitlement
+    pub async fn has_entitlement(&self, key: EntitlementKey) -> bool {
+        if granted_to_everyone().await.contains(&key) {
+            return true;
+        }
+
+        let now = Timestamp::now_utc();
+        self.entitlements
+            .iter()
+            .flatten()
+            .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
     }
 
     /// Get the relationship with another user
@@ -746,18 +851,26 @@ impl User {
 
         account.delete_all_sessions(db, None).await?;
 
+        let suspended_until = duration_days.and_then(|dur| {
+            Timestamp::now_utc().checked_add(iso8601_timestamp::Duration::days(dur as i64))
+        });
+
         self.update(
             db,
             PartialUser {
                 flags: Some(UserFlags::SuspendedUntil as i32),
-                suspended_until: duration_days.and_then(|dur| {
-                    Timestamp::now_utc().checked_add(iso8601_timestamp::Duration::days(dur as i64))
-                }),
+                suspended_until,
                 ..Default::default()
             },
             vec![],
         )
         .await?;
+
+        crate::amqp::publish_account_event(v0::AccountEvent::Suspended {
+            user_id: self.id.clone(),
+            until: suspended_until,
+        })
+        .await;
 
         if let Some(reason) = reason {
             let config = config().await;

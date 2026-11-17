@@ -3,7 +3,7 @@ use revolt_result::Error;
 use serde::{Deserialize, Serialize};
 
 use revolt_models::v0::{
-    AppendMessage, Channel, ChannelSlowmode, ChannelUnread, ChannelVoiceState, Emoji,
+    AppendMessage, Channel, ChannelSlowmode, ChannelUnread, ChannelVoiceState, Emoji, Entitlement,
     FieldsChannel, FieldsMember, FieldsMessage, FieldsRole, FieldsServer, FieldsUser,
     FieldsWebhook, Member, MemberCompositeKey, Message, PartialChannel, PartialEmoji,
     PartialMember, PartialMessage, PartialRole, PartialServer, PartialUser, PartialUserVoiceState,
@@ -33,6 +33,7 @@ pub struct ReadyPayloadFields {
     pub user_settings: Vec<String>,
     pub channel_unreads: bool,
     pub policy_changes: bool,
+    pub entitlements: bool,
 }
 
 impl Default for ReadyPayloadFields {
@@ -47,6 +48,7 @@ impl Default for ReadyPayloadFields {
             user_settings: Vec::new(),
             channel_unreads: false,
             policy_changes: true,
+            entitlements: true,
         }
     }
 }
@@ -90,6 +92,9 @@ pub enum EventV1 {
 
         #[serde(skip_serializing_if = "Option::is_none")]
         policy_changes: Option<Vec<PolicyChange>>,
+
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entitlements: Option<Vec<Entitlement>>,
     },
 
     /// Ping response
@@ -239,6 +244,12 @@ pub enum EventV1 {
     UserSettingsUpdate {
         id: String,
         update: UserSettings,
+    },
+    /// Your entitlements changed
+    ///
+    /// Carries every entitlement you currently hold, replacing any previous list.
+    EntitlementsUpdate {
+        entitlements: Vec<Entitlement>,
     },
 
     /// User has been platform banned or deleted their account
@@ -399,6 +410,7 @@ impl EventV1 {
             | DeleteAllSessions { .. }
             | UserRelationship { .. }
             | UserSettingsUpdate { .. }
+            | EntitlementsUpdate { .. }
             | UserSlowmodes { .. }
             | UserMoveVoiceChannel { .. }
             | ChannelCreate(Channel::DirectMessage { .. } | Channel::Group { .. })

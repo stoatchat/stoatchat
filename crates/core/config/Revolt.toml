@@ -94,6 +94,28 @@ call_ring_duration = 30
 # How long audit log entries last before being removed, in seconds
 expires_after = 2592000  # 30d
 
+[api.entitlements.issuers]
+# Services allowed to set user entitlements through the internal API,
+# each mapped to all the secrets it may authenticate with.
+# Leave empty to disable the entitlements API.
+#
+# billing = ["secret"]
+
+[api.entitlements]
+# Topic exchange to publish account lifecycle events (email changed,
+# disabled, deletion scheduled, deleted, suspended) to, as JSON with routing
+# keys `account.<event>`. Intended for entitlements issuers.
+# Leave empty to not publish.
+#
+# account_events_exchange = "revolt.accounts"
+
+# Entitlement keys (ULIDs) to grant every user, without expiry. Stored
+# entitlements in the database for these keys still take precedence for
+# data, but will be granted on API level regardless.
+# Leave empty to grant nothing.
+#
+# grant_to_everyone = []
+
 [api.livekit.nodes]
 
 [api.users]

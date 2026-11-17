@@ -3,13 +3,13 @@ use std::collections::{HashMap, HashSet};
 use futures::future::join_all;
 use redis_kiss::AsyncCommands;
 use revolt_database::{
+    Channel, Database, Member, MemberCompositeKey, Presence, RelationshipStatus,
     events::client::{EventV1, ReadyPayloadFields},
     util::permissions::DatabasePermissionQuery,
-    voice::{get_channel_voice_state, UserVoiceChannel},
-    Channel, Database, Member, MemberCompositeKey, Presence, RelationshipStatus,
+    voice::{UserVoiceChannel, get_channel_voice_state},
 };
 use revolt_models::v0;
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
+use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
 use revolt_presence::filter_online;
 use revolt_result::Result;
 
@@ -112,6 +112,19 @@ impl State {
                     .await?
                     .into_iter()
                     .filter(|policy| policy.created_time > user.last_acknowledged_policy_change)
+                    .map(Into::into)
+                    .collect(),
+            )
+        };
+
+        // Find all entitlements the user currently holds (bots own nothing and they will be happy)
+        let entitlements = if user.bot.is_some() || !fields.entitlements {
+            None
+        } else {
+            Some(
+                user.active_entitlements()
+                    .await
+                    .into_iter()
                     .map(Into::into)
                     .collect(),
             )
@@ -328,6 +341,7 @@ impl State {
             channel_unreads,
 
             policy_changes,
+            entitlements,
         })
     }
 

@@ -1,6 +1,6 @@
 use revolt_result::Result;
 
-use crate::{FieldsUser, PartialUser, RelationshipStatus, User};
+use crate::{Entitlement, FieldsUser, PartialUser, RelationshipStatus, User};
 use crate::{ReferenceDb, Relationship};
 
 use super::AbstractUsers;
@@ -146,6 +146,31 @@ impl AbstractUsers for ReferenceDb {
         }
 
         Ok(())
+    }
+
+    /// Set an entitlement on a user, replacing any entry with the same key
+    async fn set_user_entitlement(
+        &self,
+        id: &str,
+        entitlement: &Entitlement,
+    ) -> Result<Entitlement> {
+        let mut users = self.users.lock().await;
+        let user = users.get_mut(id).ok_or_else(|| create_error!(NotFound))?;
+        let entitlements = user.entitlements.get_or_insert_with(Vec::new);
+
+        if let Some(existing) = entitlements
+            .iter()
+            .find(|existing| existing.key == entitlement.key)
+            && existing.source == entitlement.source
+            && existing.revision >= entitlement.revision
+        {
+            return Ok(existing.clone());
+        }
+
+        entitlements.retain(|existing| existing.key != entitlement.key);
+        entitlements.push(entitlement.clone());
+
+        Ok(entitlement.clone())
     }
 
     /// Delete a user by their id
