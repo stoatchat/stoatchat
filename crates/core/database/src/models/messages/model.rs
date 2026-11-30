@@ -25,6 +25,17 @@ use crate::{
 #[cfg(feature = "tasks")]
 use crate::tasks::{self, ack::AckEvent};
 
+/// Content types accepted as the audio attachment of a voice message
+pub const VOICE_MESSAGE_FILETYPES: &[&str] = &[
+    "audio/ogg",
+    "audio/opus",
+    "audio/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/m4a",
+];
+
 auto_derived_partial!(
     /// Message
     pub struct Message {
@@ -50,6 +61,9 @@ auto_derived_partial!(
         /// Array of attachments
         #[serde(skip_serializing_if = "Option::is_none")]
         pub attachments: Option<Vec<File>>,
+        /// Voice message data
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub voice: Option<VoiceMessage>,
         /// Time at which this message was last edited
         #[serde(skip_serializing_if = "Option::is_none")]
         pub edited: Option<Timestamp>,
@@ -120,6 +134,10 @@ auto_derived!(
             by: String,
             finished_at: Option<Timestamp>,
         },
+    }
+
+    pub struct VoiceMessage {
+        pub preview: Vec<u8>,
     }
 
     /// Name and / or avatar override information
@@ -253,6 +271,7 @@ impl Default for Message {
             embeds: None,
             mentions: None,
             role_mentions: None,
+            voice: None,
             replies: None,
             reactions: Default::default(),
             interactions: Default::default(),
@@ -301,7 +320,30 @@ impl Message {
             return Err(create_error!(EmptyMessage));
         }
 
-        let allow_mass_mentions = allow_mentions && config.features.mass_mentions_enabled;
+        if data.voice.is_some() {
+            if data
+                .attachments
+                .as_ref()
+                .is_none_or(|v| v.is_empty() || v.len() > 1)
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "A voice message must have exactly one attached audio file".to_string()
+                }));
+            } else if user.as_ref().is_none_or(|u| u.bot.is_some()) {
+                return Err(create_error!(IsBot));
+            } else if data
+                .embeds
+                .as_ref()
+                .is_some_and(|embeds| !embeds.is_empty())
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "Embeds are not permitted in voice messages".to_string()
+                }));
+            }
+        }
+
+        let allow_mass_mentions =
+            allow_mentions && config.features.mass_mentions_enabled && data.voice.is_none();
 
         let mut mentions_everyone = false;
         let mut mentions_online = false;
@@ -328,6 +370,11 @@ impl Message {
 
             if mentions_everyone && mentions_online {
                 return Err(create_error!(InvalidFlagValue));
+            } else if (mentions_everyone || mentions_online) && !allow_mass_mentions {
+                // Explicit rejection, don't allow invalid flags through
+                return Err(create_error!(FailedValidation {
+                    error: "Mass mentions are not permitted for this request".to_string()
+                }));
             }
         }
 
@@ -398,6 +445,11 @@ impl Message {
             data.embeds.as_deref().unwrap_or_default(),
         ));
 
+        if data.voice.is_some() && (!role_mentions.is_empty() || !user_mentions.is_empty()) {
+            role_mentions.clear();
+            user_mentions.clear();
+        }
+
         if allow_mass_mentions && server_id.is_some() && !role_mentions.is_empty() {
             let server_data = db
                 .fetch_server(server_id.as_ref().unwrap().as_str())
@@ -408,9 +460,10 @@ impl Message {
         }
 
         // Validate the user can perform a mass mention
-        if !config.features.mass_mentions_enabled
+        if !allow_mass_mentions
             && (mentions_everyone || mentions_online || !role_mentions.is_empty())
         {
+            // Implicit clean, allow content through without triggering
             mentions_everyone = false;
             mentions_online = false;
             role_mentions.clear();
@@ -615,8 +668,20 @@ impl Message {
         }
 
         for attachment_id in data.attachments.as_deref().unwrap_or_default() {
-            attachments
-                .push(File::use_attachment(db, attachment_id, &message_id, author.id()).await?);
+            let file = File::use_attachment(db, attachment_id, &message_id, author.id()).await?;
+            if data.voice.is_some()
+                && !VOICE_MESSAGE_FILETYPES.contains(&file.content_type.as_str())
+            {
+                db.mark_attachment_as_deleted(&file.id).await?;
+                return Err(create_error!(FailedValidation {
+                    error: format!(
+                        "Voice message attachment type must be one of {}, not {}",
+                        VOICE_MESSAGE_FILETYPES.join(", "),
+                        file.content_type
+                    )
+                }));
+            }
+            attachments.push(file);
         }
 
         if !attachments.is_empty() {
@@ -634,9 +699,19 @@ impl Message {
         // Pass-through nonce value for clients
         message.nonce = Some(idempotency.into_key());
 
+        message.voice = data.voice.map(Into::into);
+
         // Send the message
         message
-            .send(db, amqp, author, user, member, &channel, generate_embeds)
+            .send(
+                db,
+                amqp,
+                author,
+                user,
+                member,
+                &channel,
+                generate_embeds && message.voice.is_none(),
+            )
             .await?;
 
         Ok(message)

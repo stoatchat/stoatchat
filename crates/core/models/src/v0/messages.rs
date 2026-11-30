@@ -11,7 +11,7 @@ use rocket::{FromForm, FromFormField};
 
 use iso8601_timestamp::Timestamp;
 
-use super::{Channel, Embed, File, Member, MessageWebhook, User, Webhook, RE_COLOUR};
+use super::{Channel, Embed, File, Member, MessageWebhook, RE_COLOUR, User, Webhook};
 
 auto_derived_partial!(
     /// Message
@@ -44,6 +44,13 @@ auto_derived_partial!(
         /// Array of attachments
         #[serde(skip_serializing_if = "Option::is_none")]
         pub attachments: Option<Vec<File>>,
+        /// Voice message
+        ///
+        /// This field contains the preview metadata shown to clients.
+        /// When this is specified, there must also be exactly one audio attachment.
+        /// The content field should be used as the transcription, however mentions will be scrubbed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub voice: Option<VoiceMessage>,
         /// Time at which this message was last edited
         #[serde(skip_serializing_if = "Option::is_none")]
         pub edited: Option<Timestamp>,
@@ -265,6 +272,11 @@ auto_derived!(
         pub content: Option<String>,
         /// Attachments to include in message
         pub attachments: Option<Vec<String>>,
+        /// Metadata for voice messages.
+        ///
+        /// Must be accompanied by a single attachment with an audio file.
+        #[cfg_attr(feature = "validator", validate)]
+        pub voice: Option<VoiceMessage>,
         /// Messages to reply to
         pub replies: Option<Vec<ReplyIntent>>,
         /// Embeds to include in message
@@ -353,10 +365,7 @@ auto_derived!(
     }
 
     /// Options for bulk deleting messages
-    #[cfg_attr(
-        feature = "validator",
-        cfg_attr(feature = "validator", derive(Validate))
-    )]
+    #[cfg_attr(feature = "validator", derive(Validate))]
     pub struct OptionsBulkDelete {
         /// Message IDs
         #[validate(length(min = 1, max = 100))]
@@ -387,6 +396,15 @@ auto_derived!(
     /// Optional fields on message
     pub enum FieldsMessage {
         Pinned,
+    }
+
+    #[cfg_attr(feature = "validator", derive(Validate))]
+    pub struct VoiceMessage {
+        /// The preview data for the voice message
+        ///
+        /// An array of 8-64 integers 0-255.
+        #[cfg_attr(feature = "validator", validate(length(min = 8, max = 64)))]
+        pub preview: Vec<u8>,
     }
 );
 
