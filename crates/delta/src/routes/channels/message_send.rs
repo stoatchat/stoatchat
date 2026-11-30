@@ -199,14 +199,15 @@ mod test {
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{
         util::{idempotency::IdempotencyKey, reference::Reference},
-        Channel, Member, Message, MessageFlagsValue, PartialChannel, PartialMember, Role, Server,
-        Session,
+        Channel, File, Member, Message, MessageFlagsValue, Metadata, PartialChannel, PartialMember,
+        Role, Server, Session, User,
     };
     use revolt_models::v0::{self, DataCreateServerChannel, MessageFlags};
     use revolt_permissions::{ChannelPermission, OverrideField};
     use revolt_result::ErrorType;
     use rocket::http::{ContentType, Header, Status};
     use serde_json::Value;
+    use ulid::Ulid;
 
     #[rocket::async_test]
     async fn message_mention_constraints() {
@@ -856,5 +857,312 @@ mod test {
             json!({ "content": "react", "interactions": { "reactions": [id] } })
         })
         .await;
+    }
+
+    /// Insert an unused attachment, as if it had been uploaded to autumn
+    async fn new_attachment(harness: &TestHarness, uploader: &User, content_type: &str) -> String {
+        let file = File {
+            id: Ulid::new().to_string(),
+            tag: "attachments".to_string(),
+            filename: "voice".to_string(),
+            hash: None,
+            uploaded_at: None,
+            uploader_id: Some(uploader.id.clone()),
+            used_for: None,
+            deleted: None,
+            reported: None,
+            metadata: Metadata::Audio,
+            content_type: content_type.to_string(),
+            size: 1024,
+            message_id: None,
+            user_id: None,
+            server_id: None,
+            object_id: None,
+        };
+
+        harness
+            .db
+            .insert_attachment(&file)
+            .await
+            .expect("Failed to insert attachment");
+
+        file.id
+    }
+
+    async fn send_message(
+        harness: &TestHarness,
+        auth: Header<'static>,
+        channel_id: &str,
+        body: Value,
+    ) -> (Status, Value) {
+        let response = harness
+            .client
+            .post(format!("/channels/{channel_id}/messages"))
+            .header(ContentType::JSON)
+            .header(auth)
+            .body(body.to_string())
+            .dispatch()
+            .await;
+
+        let status = response.status();
+        let body = response
+            .into_string()
+            .await
+            .and_then(|body| serde_json::from_str(&body).ok())
+            .unwrap_or(Value::Null);
+
+        (status, body)
+    }
+
+    fn session_header(session: &Session) -> Header<'static> {
+        Header::new("x-session-token", session.token.clone())
+    }
+
+    /// Create a server with a member who can send messages in its default channel
+    async fn voice_setup(harness: &TestHarness) -> (Server, Vec<Channel>, Session, User) {
+        let (_, session, user) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&user).await;
+        Member::create(&harness.db, &server, &user, Some(channels.clone()))
+            .await
+            .expect("Failed to create member");
+
+        (server, channels, session, user)
+    }
+
+    #[rocket::async_test]
+    async fn voice_message_preview_length() {
+        let harness = TestHarness::new().await;
+        let (_, channels, session, user) = voice_setup(&harness).await;
+        let channel = channels[0].id();
+
+        for (len, expected) in [
+            (8, Status::Ok),
+            (64, Status::Ok),
+            (0, Status::BadRequest),
+            (7, Status::BadRequest),
+            (65, Status::BadRequest),
+        ] {
+            let preview: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let (status, body) = send_message(
+                &harness,
+                session_header(&session),
+                channel,
+                json!({
+                    "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                    "voice": { "preview": preview },
+                }),
+            )
+            .await;
+
+            assert_eq!(status, expected, "Preview of length {len}: {body}");
+            if expected == Status::Ok {
+                assert_eq!(body["voice"]["preview"], json!(preview));
+            }
+        }
+
+        // Values must fit in a u8
+        let (status, _) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({
+                "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                "voice": { "preview": [256, 0, 0, 0, 0, 0, 0, 0] },
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::UnprocessableEntity);
+    }
+
+    #[rocket::async_test]
+    async fn voice_message_attachment_rules() {
+        let harness = TestHarness::new().await;
+        let (_, channels, session, user) = voice_setup(&harness).await;
+        let channel = channels[0].id();
+        let voice = json!({ "preview": [0, 1, 2, 3, 4, 5, 6, 7] });
+
+        let cases = [
+            ("no attachment", json!({ "content": "hi", "voice": voice })),
+            (
+                "two attachments",
+                json!({
+                    "attachments": [
+                        new_attachment(&harness, &user, "audio/ogg").await,
+                        new_attachment(&harness, &user, "audio/ogg").await,
+                    ],
+                    "voice": voice,
+                }),
+            ),
+            (
+                "non-audio attachment",
+                json!({
+                    "attachments": [new_attachment(&harness, &user, "image/png").await],
+                    "voice": voice,
+                }),
+            ),
+            (
+                "embeds",
+                json!({
+                    "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                    "voice": voice,
+                    "embeds": [{ "title": "embed" }],
+                }),
+            ),
+        ];
+
+        for (case, body) in cases {
+            let (status, body) =
+                send_message(&harness, session_header(&session), channel, body).await;
+            assert_eq!(status, Status::BadRequest, "Voice message with {case}");
+            assert_eq!(body["type"], "FailedValidation", "Voice message with {case}");
+        }
+
+        let (status, body) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({
+                "attachments": [new_attachment(&harness, &user, "audio/mp4").await],
+                "voice": voice,
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["attachments"][0]["content_type"], "audio/mp4");
+    }
+
+    #[rocket::async_test]
+    async fn voice_message_rejects_bots() {
+        let harness = TestHarness::new().await;
+        let (server, channels, _, user) = voice_setup(&harness).await;
+        let (bot, bot_user) = harness.new_bot(&user).await;
+        Member::create(&harness.db, &server, &bot_user, Some(channels.clone()))
+            .await
+            .expect("Failed to add bot to server");
+
+        let (status, body) = send_message(
+            &harness,
+            Header::new("x-bot-token", bot.token.clone()),
+            channels[0].id(),
+            json!({
+                "attachments": [new_attachment(&harness, &bot_user, "audio/ogg").await],
+                "voice": { "preview": [0, 1, 2, 3, 4, 5, 6, 7] },
+            }),
+        )
+        .await;
+
+        assert_eq!(status, Status::BadRequest);
+        assert_eq!(body["type"], "IsBot");
+    }
+
+    #[rocket::async_test]
+    async fn voice_message_mentions() {
+        let harness = TestHarness::new().await;
+        let (server, channels, session, user) = voice_setup(&harness).await;
+        let channel = channels[0].id();
+        let role = harness.new_role(&server, 1, None).await;
+        let (_, _, other_user) = harness.new_user().await;
+        let (_, _, other_message) = harness
+            .new_message(&other_user, &server, channels.clone())
+            .await;
+        let voice = json!({ "preview": [0, 1, 2, 3, 4, 5, 6, 7] });
+
+        // Mentions within the content are scrubbed
+        let (status, body) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({
+                "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                "voice": voice,
+                "content": format!("<@{}> <%{}> @everyone @online", other_user.id, role.id),
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert!(body["mentions"].is_null(), "User mentioned: {body}");
+        assert!(body["role_mentions"].is_null(), "Role mentioned: {body}");
+        let flags = MessageFlagsValue(body["flags"].as_u64().unwrap_or_default() as u32);
+        assert!(!flags.has(MessageFlags::MentionsEveryone));
+        assert!(!flags.has(MessageFlags::MentionsOnline));
+
+        // Replies may still mention their author
+        let (status, body) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({
+                "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                "voice": voice,
+                "replies": [{ "id": other_message.id, "mention": true }],
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["mentions"], json!([other_user.id]));
+    }
+
+    #[rocket::async_test]
+    async fn voice_message_edit_embeds() {
+        let harness = TestHarness::new().await;
+        let (_, channels, session, user) = voice_setup(&harness).await;
+        let channel = channels[0].id();
+
+        let (status, voice_message) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({
+                "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                "voice": { "preview": [0, 1, 2, 3, 4, 5, 6, 7] },
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{voice_message}");
+
+        let (status, text_message) = send_message(
+            &harness,
+            session_header(&session),
+            channel,
+            json!({ "content": "text" }),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{text_message}");
+
+        for message in [&voice_message, &text_message] {
+            let response = harness
+                .client
+                .patch(format!(
+                    "/channels/{channel}/messages/{}",
+                    message["_id"].as_str().unwrap()
+                ))
+                .header(ContentType::JSON)
+                .header(session_header(&session))
+                .body(json!({ "content": "edited", "embeds": [{ "title": "embed" }] }).to_string())
+                .dispatch()
+                .await;
+            assert_eq!(response.status(), Status::Ok);
+        }
+
+        let voice_message = harness
+            .db
+            .fetch_message(voice_message["_id"].as_str().unwrap())
+            .await
+            .expect("Failed to fetch voice message");
+        assert!(
+            voice_message.embeds.as_ref().is_none_or(|e| e.is_empty()),
+            "Embeds added to voice message"
+        );
+        assert!(voice_message.voice.is_some());
+
+        let text_message = harness
+            .db
+            .fetch_message(text_message["_id"].as_str().unwrap())
+            .await
+            .expect("Failed to fetch text message");
+        assert!(
+            text_message.embeds.is_some_and(|e| !e.is_empty()),
+            "Embeds not added to text message"
+        );
     }
 }
