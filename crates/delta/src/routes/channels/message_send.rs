@@ -201,7 +201,8 @@ pub async fn message_send(
             model_member.clone(),
             user.limits().await,
             idempotency,
-            permissions.has_channel_permission(ChannelPermission::SendEmbeds),
+            permissions.has_channel_permission(ChannelPermission::SendEmbeds)
+                && !flags.has(v0::UserFlags::RestrictedSendAttachments),
             allow_mentions,
         )
         .await?

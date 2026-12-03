@@ -215,6 +215,8 @@ auto_derived!(
         RestrictedJoinVoice = 7,
         /// User is restricted from creating servers/groups
         RestrictedCreateServer = 8,
+        /// User is restricted from creating bots
+        RestrictedCreateBots = 9,
     }
 
     /// New user profile data
