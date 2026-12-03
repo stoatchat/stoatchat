@@ -1,5 +1,4 @@
 //! Helpers for driving passkey ceremonies in tests with a software authenticator
-// Generated file.
 use revolt_database::{Account, MFATicket, Session, util::webauthn::encode_credential_id};
 use revolt_models::v0;
 use rocket::http::{ContentType, Header, Status};
