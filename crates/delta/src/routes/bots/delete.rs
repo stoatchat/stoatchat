@@ -34,7 +34,8 @@ pub async fn delete_bot(
 #[cfg(test)]
 mod test {
     use crate::{rocket, util::test::TestHarness};
-    use revolt_database::{events::client::EventV1, Bot, Totp, MFATicket};
+    use revolt_database::{events::client::EventV1, Bot, Totp, MFATicket, UserFlagsValue};
+    use revolt_models::v0::UserFlags;
     use rocket::http::{Header, Status};
     use crate::util::test::PubSubTestHelper;
 
@@ -80,7 +81,8 @@ mod test {
 
         match event {
             EventV1::UserUpdate { data, .. } => {
-                assert_eq!(data.flags, Some(2));
+                let flags = UserFlagsValue(data.flags.expect("flags set on delete") as i32);
+                assert!(flags.has(UserFlags::Deleted));
             }
             _ => unreachable!(),
         }

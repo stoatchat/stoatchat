@@ -187,6 +187,30 @@ static USERNAME_CODEPOINT_REGEX: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 
+pub struct UserFlagsValue(pub i32);
+
+impl UserFlagsValue {
+    pub fn has(&self, flag: UserFlags) -> bool {
+        self.has_value(flag as u32)
+    }
+    pub fn has_value(&self, bit: u32) -> bool {
+        let mask = 1 << bit;
+        self.0 & mask == mask
+    }
+
+    pub fn set(&mut self, flag: UserFlags, toggle: bool) -> &mut Self {
+        self.set_value(flag as u32, toggle)
+    }
+    pub fn set_value(&mut self, bit: u32, toggle: bool) -> &mut Self {
+        if toggle {
+            self.0 |= 1 << bit;
+        } else {
+            self.0 &= !(1 << bit);
+        }
+        self
+    }
+}
+
 #[allow(clippy::derivable_impls)]
 impl Default for User {
     fn default() -> Self {
@@ -749,10 +773,13 @@ impl User {
 
         account.delete_all_sessions(db, None).await?;
 
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Suspended, true);
+
         self.update(
             db,
             PartialUser {
-                flags: Some(UserFlags::SuspendedUntil as i32),
+                flags: Some(flags.0),
                 suspended_until: duration_days.and_then(|dur| {
                     Timestamp::now_utc().checked_add(iso8601_timestamp::Duration::days(dur as i64))
                 }),
@@ -792,10 +819,13 @@ impl User {
 
     /// Unsuspend the user
     pub async fn unsuspend(&mut self, db: &Database) -> Result<()> {
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Suspended, false);
+
         self.update(
             db,
             PartialUser {
-                flags: Some(0),
+                flags: Some(flags.0),
                 suspended_until: None,
                 ..Default::default()
             },
@@ -816,12 +846,15 @@ impl User {
 
     /// Mark as deleted
     pub async fn mark_deleted(&mut self, db: &Database) -> Result<()> {
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Deleted, true);
+
         self.update(
             db,
             PartialUser {
                 username: Some(format!("Deleted User {}", self.id)),
                 discriminator: Some("0000".to_string()),
-                flags: Some(2),
+                flags: Some(flags.0),
                 relations: Some(Vec::new()),
                 ..Default::default()
             },
