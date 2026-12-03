@@ -32,7 +32,7 @@ auto_derived_partial!(
         /// Display name
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub display_name: Option<String>,
-         /// User's pronouns
+        /// User's pronouns
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub pronouns: Option<String>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -194,17 +194,29 @@ auto_derived!(
         ReservedRelevantJokeBadge2 = 1024,
     }
 
-    /// User flag enum
+    /// User flag bitfield
     #[repr(u32)]
     pub enum UserFlags {
         /// User has been suspended from the platform
-        SuspendedUntil = 1,
+        Suspended = 0,
         /// User has deleted their account
-        Deleted = 2,
+        Deleted = 1,
         /// User was banned off the platform
-        Banned = 4,
+        Banned = 2,
         /// User was marked as spam and removed from platform
-        Spam = 8,
+        Spam = 3,
+        /// User is restricted from sending messages
+        RestrictedSendMessages = 4,
+        /// User is restricted from sending attachments/embeds
+        RestrictedSendAttachments = 5,
+        /// User is restricted from sending friend requests
+        RestrictedSendFriendRequests = 6,
+        /// User is restricted from joining voice channels
+        RestrictedJoinVoice = 7,
+        /// User is restricted from creating servers/groups
+        RestrictedCreateServer = 8,
+        /// User is restricted from creating bots
+        RestrictedCreateBots = 9,
     }
 
     /// New user profile data

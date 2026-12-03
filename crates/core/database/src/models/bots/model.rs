@@ -232,7 +232,10 @@ use crate::{Bot, FieldsBot, PartialBot, User};
             bot.delete(&db).await.unwrap();
             assert!(db.fetch_bot(&bot.id).await.is_err());
             assert_eq!(0, db.get_number_of_bots_by_user(&owner.id).await.unwrap());
-            assert_eq!(db.fetch_user(&bot.id).await.unwrap().flags, Some(2))
+            let flags = crate::UserFlagsValue(
+                db.fetch_user(&bot.id).await.unwrap().flags.expect("flags set on delete"),
+            );
+            assert!(flags.has(revolt_models::v0::UserFlags::Deleted));
         });
     }
 }

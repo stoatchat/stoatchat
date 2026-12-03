@@ -6,8 +6,8 @@ use redis_kiss::redis::aio::PubSub;
 use revolt_database::util::email::normalise_email;
 use revolt_database::util::password::hash_password;
 use revolt_database::{
-    AMQP, Bot, Channel, Database, Emoji, EmojiParent, Member, Message, PartialRole, Server, User,
-    events::client::EventV1,
+    AMQP, Bot, Channel, Database, Emoji, EmojiParent, Member, Message, PartialRole, PartialUser,
+    Server, User, UserFlagsValue, events::client::EventV1,
 };
 use revolt_database::{Account, EmailVerification, Session};
 use revolt_database::{Role, util::idempotency::IdempotencyKey};
@@ -178,6 +178,44 @@ impl TestHarness {
         .await
         .expect("Failed to create message");
         (channel.clone(), member, message)
+    }
+
+    /// Set the given moderation flags on a user, preserving any flags already set
+    pub async fn restrict_user(&self, user: &mut User, flags: &[v0::UserFlags]) {
+        let mut value = UserFlagsValue(user.flags.unwrap_or_default());
+        for flag in flags {
+            value.set(flag.clone(), true);
+        }
+
+        user.update(
+            &self.db,
+            PartialUser {
+                flags: Some(value.0),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("Failed to set user flags");
+    }
+
+    /// POST a JSON body as the given session
+    pub async fn post_json(&self, session: &Session, path: String, body: serde_json::Value) -> LocalResponse<'_> {
+        self.client
+            .post(path)
+            .header(rocket::http::ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(body.to_string())
+            .dispatch()
+            .await
+    }
+
+    /// Assert a response is a 423 `AccountRestricted` error naming the given restriction
+    pub async fn assert_restricted(response: LocalResponse<'_>, restriction: &str) {
+        assert_eq!(response.status(), rocket::http::Status::Locked);
+        let body: serde_json::Value = response.into_json().await.expect("error body");
+        assert_eq!(body["type"], "AccountRestricted", "body: {body}");
+        assert_eq!(body["restriction"], restriction, "body: {body}");
     }
 
     pub async fn with_session(session: Session, request: LocalRequest<'_>) -> LocalResponse<'_> {

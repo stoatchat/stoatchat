@@ -1,8 +1,8 @@
-use revolt_database::{Bot, Database, User};
+use revolt_database::{Bot, Database, User, UserFlagsValue};
 use revolt_models::v0;
-use revolt_result::{create_error, Result};
-use rocket::serde::json::Json;
+use revolt_result::{Result, create_error};
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Create Bot
@@ -15,6 +15,13 @@ pub async fn create_bot(
     user: User,
     info: Json<v0::DataCreateBot>,
 ) -> Result<Json<v0::BotWithUserResponse>> {
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedCreateBots) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Create Bots".to_string()
+        }));
+    }
+
     let info = info.into_inner();
     info.validate().map_err(|error| {
         create_error!(FailedValidation {
