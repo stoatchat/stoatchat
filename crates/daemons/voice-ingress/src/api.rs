@@ -1,21 +1,21 @@
 use livekit_api::{access_token::TokenVerifier, webhooks::WebhookReceiver};
 use livekit_protocol::TrackType;
 use revolt_database::{
+    AMQP, Channel, Database, PartialMessage, SystemMessage,
     events::client::EventV1,
     iso8601_timestamp::{Duration, Timestamp},
     util::reference::Reference,
     voice::{
-        create_voice_state, delete_channel_voice_state, delete_voice_state,
-        get_call_notification_recipients, get_user_moved_from_voice, get_user_moved_to_voice,
-        get_voice_channel_members, set_channel_call_started_system_message,
-        take_channel_call_started_system_message, update_voice_state_tracks, RoomMetadata,
-        UserVoiceChannel, VoiceClient,
+        RoomMetadata, UserVoiceChannel, VoiceClient, create_voice_state,
+        delete_channel_voice_state, delete_voice_state, get_call_notification_recipients,
+        get_user_moved_from_voice, get_user_moved_to_voice, get_voice_channel_members,
+        set_channel_call_started_system_message, take_channel_call_started_system_message,
+        update_voice_state_tracks,
     },
-    Channel, Database, PartialMessage, SystemMessage, AMQP,
 };
 use revolt_models::v0;
 use revolt_result::{Result, ToRevoltError};
-use rocket::{post, State};
+use rocket::{State, post};
 use rocket_empty::EmptyResponse;
 use ulid::Ulid;
 
@@ -204,6 +204,7 @@ pub async fn ingress(
                 EventV1::VoiceChannelLeave {
                     id: channel_id.clone(),
                     user: user_id.clone(),
+                    reason: None,
                 }
                 .p(channel_id.clone())
                 .await;
@@ -261,7 +262,10 @@ pub async fn ingress(
                                 )
                                 .await?;
                         } else {
-                            log::error!("Broken State: Call started message ID ({}) does not contain a CallStarted system message.", &message.id)
+                            log::error!(
+                                "Broken State: Call started message ID ({}) does not contain a CallStarted system message.",
+                                &message.id
+                            )
                         }
                     };
                 };
@@ -286,11 +290,10 @@ pub async fn ingress(
             // TODO: figure out how to track audio stream quality
 
             if event.event == "track_published" {
-                let mut disconnect = false;
+                let mut disconnect_reason = None;
 
                 if track.r#type == TrackType::Data as i32 {
-                    log::debug!("User published data");
-                    disconnect = true;
+                    disconnect_reason = Some("User published data");
                 };
 
                 if track.r#type == TrackType::Video as i32 {
@@ -299,24 +302,34 @@ pub async fn ingress(
                         && track.width * track.height
                             > user_limits.video_resolution[0] * user_limits.video_resolution[1]
                     {
-                        log::debug!("User published video with out of bounds resolution");
-                        disconnect = true;
+                        disconnect_reason =
+                            Some("User published video with out of bounds resolution");
                     };
 
                     if user_limits.video_aspect_ratio[0] != user_limits.video_aspect_ratio[1]
                         && !(user_limits.video_aspect_ratio[0]..=user_limits.video_aspect_ratio[1])
                             .contains(&(track.width as f32 / track.height as f32))
                     {
-                        log::debug!("User published video with out of bounds aspect ratio");
-                        disconnect = true;
+                        disconnect_reason =
+                            Some("User published video with out of bounds aspect ratio");
                     };
                 };
 
-                if disconnect {
-                    log::debug!("Removing user {user_id} from channel {channel_id} {event:?} due to forbidden track.");
+                if let Some(disconnect_reason) = disconnect_reason {
+                    log::debug!(
+                        "Removing user {user_id} from channel {channel_id} {event:?} due to forbidden track: {disconnect_reason}"
+                    );
 
                     let _ = voice_client.remove_user(node, user_id, channel_id).await;
                     delete_voice_state(&channel, user_id).await?;
+
+                    EventV1::VoiceChannelLeave {
+                        id: channel_id.clone(),
+                        user: user_id.clone(),
+                        reason: Some(disconnect_reason.to_string()),
+                    }
+                    .p(channel_id.clone())
+                    .await;
 
                     return Ok(EmptyResponse);
                 };
