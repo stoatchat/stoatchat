@@ -1,19 +1,19 @@
 use std::time::Duration;
 
-use redis_kiss::{get_connection, redis, AsyncCommands};
+use redis_kiss::{AsyncCommands, get_connection, redis};
 use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
+use revolt_database::{AMQP, Channel, Interactions, Message, UserFlagsValue};
 use revolt_database::{
-    util::idempotency::IdempotencyKey, util::reference::Reference, Database, User,
+    Database, User, util::idempotency::IdempotencyKey, util::reference::Reference,
 };
-use revolt_database::{Channel, Interactions, Message, AMQP};
 use revolt_models::v0;
 use revolt_models::v0::ChannelSlowmode;
 use revolt_permissions::PermissionQuery;
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-use revolt_result::{create_error, Result};
-use rocket::serde::json::Json;
+use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
+use revolt_result::{Result, create_error};
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Send Message
@@ -29,18 +29,25 @@ pub async fn message_send(
     data: Json<v0::DataMessageSend>,
     idempotency: IdempotencyKey,
 ) -> Result<Json<v0::Message>> {
-    let data = data.into_inner();
-    data.validate().map_err(|error| {
-        create_error!(FailedValidation {
-            error: error.to_string()
-        })
-    })?;
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedSendMessages) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Send Messages".to_string()
+        }));
+    }
 
     // Ensure we have permissions to send a message
     let channel = target.as_channel(db).await?;
     let mut query = DatabasePermissionQuery::new(db, &user).channel(&channel);
     let permissions = calculate_channel_permissions(&mut query).await;
     permissions.throw_if_lacking_channel_permission(ChannelPermission::SendMessage)?;
+
+    let data = data.into_inner();
+    data.validate().map_err(|error| {
+        create_error!(FailedValidation {
+            error: error.to_string()
+        })
+    })?;
 
     // Verify permissions for masquerade
     if let Some(masq) = &data.masquerade {
@@ -53,11 +60,21 @@ pub async fn message_send(
 
     // Check permissions for embeds
     if data.embeds.as_ref().is_some_and(|v| !v.is_empty()) {
+        if flags.has(v0::UserFlags::RestrictedSendAttachments) {
+            return Err(create_error!(AccountRestricted {
+                restriction: "Send Embeds".to_string()
+            }));
+        }
         permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
     }
 
     // Check permissions for files
     if data.attachments.as_ref().is_some_and(|v| !v.is_empty()) {
+        if flags.has(v0::UserFlags::RestrictedSendAttachments) {
+            return Err(create_error!(AccountRestricted {
+                restriction: "Send Files".to_string()
+            }));
+        }
         permissions.throw_if_lacking_channel_permission(ChannelPermission::UploadFiles)?;
     }
 
@@ -198,9 +215,9 @@ mod test {
 
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{
-        util::{idempotency::IdempotencyKey, reference::Reference},
         Channel, Member, Message, MessageFlagsValue, PartialChannel, PartialMember, Role, Server,
         Session,
+        util::{idempotency::IdempotencyKey, reference::Reference},
     };
     use revolt_models::v0::{self, DataCreateServerChannel, MessageFlags};
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -820,31 +837,123 @@ mod test {
 
     #[rocket::async_test]
     async fn send_content_external_emoji() {
-        assert_external_emoji_gated("content", |id| json!({ "content": format!(":{id}:") }))
-            .await;
+        assert_external_emoji_gated("content", |id| json!({ "content": format!(":{id}:") })).await;
     }
 
     #[rocket::async_test]
     async fn send_embed_description_external_emoji() {
-        assert_external_emoji_gated("embed description", |id| {
-            json!({ "embeds": [{ "description": format!(":{id}:") }] })
-        })
+        assert_external_emoji_gated(
+            "embed description",
+            |id| json!({ "embeds": [{ "description": format!(":{id}:") }] }),
+        )
         .await;
     }
 
     #[rocket::async_test]
     async fn send_embed_title_external_emoji() {
-        assert_external_emoji_gated("embed title", |id| {
-            json!({ "embeds": [{ "title": format!(":{id}:") }] })
-        })
+        assert_external_emoji_gated(
+            "embed title",
+            |id| json!({ "embeds": [{ "title": format!(":{id}:") }] }),
+        )
         .await;
     }
 
     #[rocket::async_test]
     async fn send_interactions_reactions_external_emoji() {
-        assert_external_emoji_gated("interactions.reactions", |id| {
-            json!({ "content": "react", "interactions": { "reactions": [id] } })
-        })
+        assert_external_emoji_gated(
+            "interactions.reactions",
+            |id| json!({ "content": "react", "interactions": { "reactions": [id] } }),
+        )
         .await;
+    }
+
+    #[rocket::async_test]
+    async fn restricted_send_messages() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (_, channels) = harness.new_server(&user).await;
+        let path = format!("/channels/{}/messages", channels[0].id());
+
+        let response = harness
+            .post_json(&session, path.clone(), json!({ "content": "hi" }))
+            .await;
+        assert_eq!(response.status(), Status::Ok, "control: unrestricted send");
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedSendMessages])
+            .await;
+
+        let response = harness
+            .post_json(&session, path, json!({ "content": "hi" }))
+            .await;
+        TestHarness::assert_restricted(response, "Send Messages").await;
+    }
+
+    #[rocket::async_test]
+    async fn restricted_send_attachments() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (_, channels) = harness.new_server(&user).await;
+        let path = format!("/channels/{}/messages", channels[0].id());
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedSendAttachments])
+            .await;
+
+        let response = harness
+            .post_json(&session, path.clone(), json!({ "content": "hi" }))
+            .await;
+        assert_eq!(
+            response.status(),
+            Status::Ok,
+            "plain text should not be restricted"
+        );
+
+        let response = harness
+            .post_json(
+                &session,
+                path.clone(),
+                json!({ "embeds": [{ "description": "embed" }] }),
+            )
+            .await;
+        TestHarness::assert_restricted(response, "Send Embeds").await;
+
+        // Rejected before the attachment id is resolved, so a fake id is fine
+        let response = harness
+            .post_json(
+                &session,
+                path,
+                json!({ "attachments": ["01HZZZZZZZZZZZZZZZZZZZZZZZ"] }),
+            )
+            .await;
+        TestHarness::assert_restricted(response, "Send Files").await;
+    }
+
+    /// Unrelated restrictions must not block sending a message
+    #[rocket::async_test]
+    async fn send_with_unrelated_restrictions() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (_, channels) = harness.new_server(&user).await;
+
+        harness
+            .restrict_user(
+                &mut user,
+                &[
+                    v0::UserFlags::RestrictedSendFriendRequests,
+                    v0::UserFlags::RestrictedJoinVoice,
+                    v0::UserFlags::RestrictedCreateServer,
+                ],
+            )
+            .await;
+
+        let response = harness
+            .post_json(
+                &session,
+                format!("/channels/{}/messages", channels[0].id()),
+                json!({ "content": "hi" }),
+            )
+            .await;
+        assert_eq!(response.status(), Status::Ok);
     }
 }

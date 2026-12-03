@@ -205,6 +205,16 @@ auto_derived!(
         Banned = 2,
         /// User was marked as spam and removed from platform
         Spam = 3,
+        /// User is restricted from sending messages
+        RestrictedSendMessages = 4,
+        /// User is restricted from sending attachments/embeds
+        RestrictedSendAttachments = 5,
+        /// User is restricted from sending friend requests
+        RestrictedSendFriendRequests = 6,
+        /// User is restricted from joining voice channels
+        RestrictedJoinVoice = 7,
+        /// User is restricted from creating servers/groups
+        RestrictedCreateServer = 8,
     }
 
     /// New user profile data

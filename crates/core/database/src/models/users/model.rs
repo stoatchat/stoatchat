@@ -937,7 +937,37 @@ impl User {
 
 #[cfg(test)]
 mod tests {
-    use crate::User;
+    use crate::{User, UserFlagsValue};
+    use revolt_models::v0::UserFlags;
+
+    /// Wire values must stay stable: bits 0-3 match the pre-bitfield enum values (1, 2, 4, 8),
+    /// and the restriction flags take the next bits without colliding.
+    #[test]
+    fn user_flags_bit_positions() {
+        let expected = [
+            (UserFlags::Suspended, 1),
+            (UserFlags::Deleted, 2),
+            (UserFlags::Banned, 4),
+            (UserFlags::Spam, 8),
+            (UserFlags::RestrictedSendMessages, 16),
+            (UserFlags::RestrictedSendAttachments, 32),
+            (UserFlags::RestrictedSendFriendRequests, 64),
+            (UserFlags::RestrictedJoinVoice, 128),
+            (UserFlags::RestrictedCreateServer, 256),
+        ];
+
+        for (flag, value) in expected {
+            let mut flags = UserFlagsValue(0);
+            flags.set(flag.clone(), true);
+            assert_eq!(flags.0, value, "{flag:?}");
+            assert!(UserFlagsValue(value).has(flag.clone()));
+
+            // Unsetting one flag must not disturb the others
+            let mut all = UserFlagsValue(0b1_1111_1111);
+            all.set(flag.clone(), false);
+            assert_eq!(all.0, 0b1_1111_1111 & !value, "{flag:?}");
+        }
+    }
 
     #[test]
     fn username_validation_blocked_names() {
