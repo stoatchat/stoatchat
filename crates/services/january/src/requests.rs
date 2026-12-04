@@ -37,10 +37,16 @@ lazy_static! {
         .expect("reqwest Client");
 
     /// Spoof User Agent as Discord
-    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new("^(?:(?:old\\.|new\\.|www\\.)reddit)\\.com|klipy\\.com").expect("valid regex");
+    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new(r"^(?:(?:old|new|www|sh|np|m)\.)?reddit\.com$|klipy\.com").expect("valid regex");
 
     /// Regex for matching new Reddit URLs
-    static ref RE_URL_NEW_REDDIT: Regex = Regex::new("^(?:(?:new\\.|www\\.)?reddit).com").expect("valid regex");
+    static ref RE_URL_NEW_REDDIT: Regex = Regex::new(r"^https?://(?:(?:new|www|sh|np|m)\.)?reddit\.com").expect("valid regex");
+
+    /// Regex for matching Reddit post URLs
+    static ref RE_URL_REDDIT_POST: Regex = Regex::new(
+        r"^https?://(?:(?:old|new|www|sh|np|m)\.)?reddit\.com(/(?:r|u|user)/[^/?#]+/comments/[^/?#]+(?:/[^?#]*)?)"
+    )
+    .expect("valid regex");
 
     /// Regex for matching twitter URLs (and fixers)
     static ref RE_URL_TWITTER: Regex = Regex::new("^(?:(?:https?:)?//)?(?:(?:www|mobile)\\.)?(?:(?:vx|fx)?twitter|(?:fixv|fixup|girlcock|stupidpenis|hotyurise)?x)\\.com/(?:[^/?#]+/){1,2}status/(\\d+)(?:/[^?#]*)?(?:\\?(?:[^#]*?&)?lang=([A-Za-z\\-]{2,10})(?:[&#]|$))?").expect("valid regex");
@@ -333,6 +339,8 @@ impl Request {
 
     /// Generate embed for a given URL
     pub async fn generate_embed(mut url: String) -> Result<Embed> {
+        let original_url = url.clone();
+
         // Re-map certain links for better metadata generation
         if RE_URL_NEW_REDDIT.is_match(&url) {
             url = RE_URL_NEW_REDDIT
@@ -387,6 +395,16 @@ impl Request {
 
             Ok(embed)
         } else {
+            if let Some(captures) = RE_URL_REDDIT_POST.captures(&url) {
+                if let Ok(embed) =
+                    specialty::SpecialtySitesGenerator::reddit(&original_url, &captures[1]).await
+                    && !matches!(embed, Embed::None)
+                {
+                    EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
+                    return Ok(embed);
+                }
+            }
+
             let request = Request::new_from_str(&url).await?;
             let embed = match (request.mime.type_(), request.mime.subtype()) {
                 (_, mime::HTML) => {

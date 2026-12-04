@@ -7,6 +7,7 @@ use revolt_result::{Result, create_error};
 use crate::requests::{RE_URL_YOUTUBE, Request};
 use crate::site_models::fxtwitter::{FxTwitterMediaElement, FxTwitterQuote};
 use crate::site_models::gifbox::GifboxOEmbed;
+use crate::site_models::reddit::{RedditListing, RedditPost};
 
 pub struct SpecialtySitesGenerator {}
 
@@ -247,4 +248,159 @@ impl SpecialtySitesGenerator {
 
         Ok(Embed::Website(metadata))
     }
+
+    pub async fn reddit(original_url: &str, path: &str) -> Result<Embed> {
+        let json_url = format!(
+            "https://old.reddit.com/{}/.json?raw_json=1",
+            path.trim_matches('/')
+        );
+
+        let body = Request::new_from_str(&json_url)
+            .await?
+            .response
+            .text()
+            .await
+            .map_err(|_| create_error!(ProxyError))?;
+
+        let listings: Vec<RedditListing> =
+            serde_json::from_str(&body).map_err(|_| create_error!(ProxyError))?;
+
+        let post = listings
+            .into_iter()
+            .next()
+            .and_then(|listing| listing.data.children.into_iter().next())
+            .map(|child| child.data)
+            .ok_or_else(|| create_error!(ProxyError))?;
+
+        let (image, video) = extract_reddit_media(&post)
+            .or_else(|| post.crosspost_parent_list.first().and_then(extract_reddit_media))
+            .unwrap_or((None, None));
+
+        let mut stats = Vec::new();
+        if let Some(score) = post.score {
+            stats.push(format!("⬆ {score}"));
+        }
+        if let Some(comments) = post.num_comments {
+            stats.push(format!("💬 {comments}"));
+        }
+        if let Some(author) = post.author.as_deref()
+            && !author.is_empty()
+            && author != "[deleted]"
+        {
+            stats.push(format!("u/{author}"));
+        }
+        let stats_line = stats.join(" · ");
+
+        let selftext = post.selftext.trim();
+        let description = match (selftext.is_empty(), stats_line.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(stats_line),
+            (false, true) => Some(selftext.to_owned()),
+            (false, false) => {
+                // Keep room for the stats footer within WebsiteMetadata::truncate()'s 1000-byte limit
+                let max_body = 1000usize.saturating_sub(stats_line.len() + 5);
+                let body = if selftext.len() > max_body {
+                    let mut end = max_body;
+                    while !selftext.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}…", &selftext[..end])
+                } else {
+                    selftext.to_owned()
+                };
+                Some(format!("{body}\n\n{stats_line}"))
+            }
+        };
+
+        let canonical_url = post
+            .permalink
+            .as_deref()
+            .map(|p| format!("https://www.reddit.com{p}"))
+            .unwrap_or_else(|| original_url.to_owned());
+
+        let mut metadata = WebsiteMetadata {
+            url: Some(canonical_url),
+            original_url: Some(original_url.to_owned()),
+            special: None,
+            title: Some(post.title),
+            description,
+            image,
+            video,
+            site_name: post
+                .subreddit_name_prefixed
+                .or_else(|| Some("Reddit".to_string())),
+            icon_url: Some(
+                "https://www.redditstatic.com/desktop2x/img/favicon/android-icon-192x192.png"
+                    .to_string(),
+            ),
+            colour: Some("#FF4500".to_string()),
+        };
+
+        metadata.truncate();
+        Ok(Embed::Website(metadata))
+    }
+}
+
+fn extract_reddit_media(post: &RedditPost) -> Option<(Option<Image>, Option<Video>)> {
+    if let Some(video) = post
+        .secure_media
+        .as_ref()
+        .or(post.media.as_ref())
+        .and_then(|m| m.reddit_video.as_ref())
+        && let Some(url) = video.fallback_url.as_ref()
+    {
+        return Some((
+            None,
+            Some(Video {
+                url: url.clone(),
+                width: video.width.unwrap_or(0),
+                height: video.height.unwrap_or(0),
+            }),
+        ));
+    }
+
+    if let Some(gallery) = post.gallery_data.as_ref()
+        && let Some(metadata) = post.media_metadata.as_ref()
+        && let Some(first) = gallery.items.first()
+        && let Some(source) = metadata.get(&first.media_id).and_then(|m| m.s.as_ref())
+    {
+        let (url, animated) = if let Some(gif) = source.gif.as_ref() {
+            (Some(gif), true)
+        } else {
+            (source.u.as_ref(), false)
+        };
+
+        if let Some(url) = url {
+            return Some((
+                Some(Image {
+                    url: url.clone(),
+                    width: source.x.unwrap_or(0),
+                    height: source.y.unwrap_or(0),
+                    size: revolt_models::v0::ImageSize::Large,
+                    animated,
+                }),
+                None,
+            ));
+        }
+    }
+
+    if let Some(source) = post
+        .preview
+        .as_ref()
+        .and_then(|p| p.images.first())
+        .and_then(|img| img.source.as_ref())
+    {
+        return Some((
+            Some(Image {
+                url: source.url.clone(),
+                width: source.width,
+                height: source.height,
+                size: revolt_models::v0::ImageSize::Large,
+                animated: false,
+            }),
+            None,
+        ));
+    }
+
+    None
 }
