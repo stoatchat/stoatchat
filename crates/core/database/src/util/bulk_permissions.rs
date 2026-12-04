@@ -144,10 +144,6 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
                 Channel::TextChannel {
                     default_permissions,
                     ..
-                }
-                | Channel::VoiceChannel {
-                    default_permissions,
-                    ..
                 } => default_permissions.unwrap_or_default().into(),
                 _ => Default::default(),
             }
@@ -156,16 +152,14 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
         }
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, deprecated)]
     fn get_channel_type(&mut self) -> ChannelType {
         if let Some(channel) = &self.channel {
             match channel {
                 Channel::DirectMessage { .. } => ChannelType::DirectMessage,
                 Channel::Group { .. } => ChannelType::Group,
                 Channel::SavedMessages { .. } => ChannelType::SavedMessages,
-                Channel::TextChannel { .. } | Channel::VoiceChannel { .. } => {
-                    ChannelType::ServerChannel
-                }
+                Channel::TextChannel { .. } => ChannelType::ServerChannel,
             }
         } else {
             ChannelType::Unknown
@@ -178,9 +172,6 @@ impl<'z> BulkDatabasePermissionQuery<'z> {
         if let Some(channel) = &self.channel {
             match channel {
                 Channel::TextChannel {
-                    role_permissions, ..
-                }
-                | Channel::VoiceChannel {
                     role_permissions, ..
                 } => role_permissions,
                 _ => panic!("Not supported for non-server channels"),
@@ -204,12 +195,6 @@ async fn calculate_members_permissions<'a>(
         .clone()
     {
         Channel::TextChannel {
-            id,
-            role_permissions,
-            default_permissions,
-            ..
-        }
-        | Channel::VoiceChannel {
             id,
             role_permissions,
             default_permissions,
@@ -295,14 +280,30 @@ async fn calculate_members_permissions<'a>(
             continue;
         }
 
-        // Get the user's server permissions
-        let mut permission = calculate_server_permissions(&query.server, user, member);
+        // Get the server default permission, apply channel default override
+        let mut permission = PermissionValue::from(query.server.default_permissions);
 
         if let Some(defaults) = channel_default_permissions {
             permission.apply(defaults.into());
         }
 
-        // Get the applicable role overrides
+        // Apply server role overrides
+        let mut server_roles = query.server
+            .roles
+            .iter()
+            .filter(|(id, _)| member.roles.contains(id))
+            .map(|(_, role)| {
+                let v: Override = role.permissions.into();
+                (role.rank, v)
+            })
+            .collect::<Vec<(i64, Override)>>();
+
+        server_roles.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, role_override) in server_roles {
+            permission.apply(role_override);
+        }
+
+        // Get the applicable channel role overrides
         let mut roles = channel_role_permissions
             .iter()
             .filter(|(id, _)| member.roles.contains(id))
@@ -319,6 +320,10 @@ async fn calculate_members_permissions<'a>(
 
         for role_override in overrides {
             permission.apply(role_override)
+        }
+
+        if member.in_timeout() {
+            permission.restrict(*ALLOW_IN_TIMEOUT);
         }
 
         resp.insert(user.id.clone(), permission);

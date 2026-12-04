@@ -1,17 +1,14 @@
-use std::net::SocketAddr;
-
 use async_trait::async_trait;
 use axum::{
     Json, RequestPartsExt, Router,
     body::Body,
-    extract::{ConnectInfo, FromRef, FromRequestParts, State},
+    extract::{FromRef, FromRequestParts, State},
     http::{HeaderValue, Request, StatusCode, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
 };
-use revolt_database::{Database, User};
-use revolt_config::config;
+use revolt_database::{Database, User, util::ip::axum::to_real_ip};
 
 use crate::ratelimiter::{RatelimitInformation, Ratelimiter, RequestKind};
 
@@ -23,26 +20,6 @@ impl RequestKind for AxumRequestKind {
 }
 
 pub type RatelimitStorage = crate::ratelimiter::RatelimitStorage<AxumRequestKind>;
-
-fn to_ip(parts: &Parts) -> String {
-    parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.ip().to_string())
-        .unwrap_or_default()
-}
-
-async fn to_real_ip(parts: &Parts) -> String {
-    if config().await.api.security.trust_cloudflare {
-        parts
-            .headers
-            .get("CF-Connecting-IP")
-            .map(|x| x.to_str().unwrap().to_string())
-            .unwrap_or_else(|| to_ip(parts))
-    } else {
-        to_ip(parts)
-    }
-}
 
 #[async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for Ratelimiter
@@ -60,17 +37,26 @@ where
         {
             let storage = RatelimitStorage::from_ref(state);
 
-            let identifier = if let Ok(user) = parts.extract_with_state::<User, _>(state).await {
-                user.id
-            } else {
-                to_real_ip(parts).await
-            };
+            let (identifier, user) =
+                if let Ok(user) = parts.extract_with_state::<User, _>(state).await {
+                    (user.id.clone(), Some(user))
+                } else {
+                    (to_real_ip(parts).await, None)
+                };
 
-            let (bucket, resource) = storage.resolver.resolve_bucket(parts);
-            let limit = storage.resolver.resolve_bucket_limit(bucket);
+            let (bucket, resource) = storage.resolver.resolve_bucket(parts, user.as_ref()).await;
+            let (limit, window) = storage
+                .resolver
+                .resolve_bucket_limit(bucket, user.as_ref())
+                .await;
 
-            let ratelimiter =
-                Ratelimiter::from(&storage.map, &identifier, limit, (bucket, resource));
+            let ratelimiter = Ratelimiter::from(
+                &identifier,
+                limit,
+                window,
+                (&storage.resolver.apply_bucket(bucket, resource), resource),
+            )
+            .await;
 
             parts.extensions.insert(ratelimiter.map_err(Json));
         };
@@ -153,6 +139,7 @@ pub async fn ratelimit_middleware(
         limit,
         remaining,
         reset,
+        window: _,
     } = ratelimiter;
 
     let headers = response.headers_mut();

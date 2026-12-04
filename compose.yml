@@ -1,25 +1,42 @@
+name: stoat-backend
+
 services:
   # Redis
   redis:
-    image: eqalpha/keydb
+    image: mirror.gcr.io/eqalpha/keydb
     ports:
       - "6379:6379"
 
   # MongoDB
   database:
-    image: mongo
+    image: mirror.gcr.io/mongo
+    command: mongod --replSet rs0
     ports:
       - "27017:27017"
     volumes:
       - ./.data/db:/data/db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: echo "try { rs.status() } catch (err) { rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]}) }" | mongosh --port 27017 --quiet
+      interval: 5s
+      timeout: 30s
+      start_period: 0s
+      start_interval: 1s
+      retries: 30
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
 
-  # MinIO
+  # Silo: The artist formerly known as MinIO: S3-compatible storage server
   minio:
-    image: minio/minio
-    command: server /data
+    image: mirror.gcr.io/pgsty/silo
+    command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: minioautumn
       MINIO_ROOT_PASSWORD: minioautumn
+      MINIO_REGION: minio
     volumes:
       - ./.data/minio:/data
     ports:
@@ -27,9 +44,9 @@ services:
       - "14010:9001"
     restart: always
 
-  # Create buckets for minio.
+  # Create buckets for Silo.
   createbuckets:
-    image: minio/mc
+    image: mirror.gcr.io/pgsty/mc
     depends_on:
       - minio
     entrypoint: >
@@ -40,7 +57,7 @@ services:
 
   # Rabbit
   rabbit:
-    image: rabbitmq:3-management
+    image: mirror.gcr.io/rabbitmq:4-management
     environment:
       RABBITMQ_DEFAULT_USER: rabbituser
       RABBITMQ_DEFAULT_PASS: rabbitpass
@@ -55,7 +72,7 @@ services:
 
   # Mock SMTP server
   maildev:
-    image: soulteary/maildev
+    image: mirror.gcr.io/maildev/maildev:2.2.1
     ports:
       - "14025:25"
       - "14080:8080"
@@ -64,3 +81,24 @@ services:
       MAILDEV_WEB_PORT: 8080
       MAILDEV_INCOMING_USER: smtp
       MAILDEV_INCOMING_PASS: smtp
+
+  # LiveKit
+  livekit:
+    image: ghcr.io/stoatchat/livekit-server:v1.9.13
+    command: --config /etc/livekit.yml
+    network_mode: "host"
+    volumes:
+      - ./livekit.yml:/etc/livekit.yml
+
+  # Grafana LGTM (OTel Collector + Loki + Tempo + Prometheus + Grafana)
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.35.0
+    ports:
+      - "13000:3000" # Grafana UI
+      - "4318:4318" # OTLP/HTTP
+
+  # Waits for dependencies, used by `mise docker:start`
+  wait:
+    image: dokku/wait
+    command: -c rabbit:5672,database:27017,redis:6379
+    profiles: [tools]

@@ -1,140 +1,109 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     hash::RandomState,
+    sync::Arc,
 };
 
-use crate::consumers::inbound::internal::*;
-use amqprs::{
-    channel::{BasicPublishArguments, Channel},
-    connection::Connection,
-    consumer::AsyncConsumer,
-    BasicProperties, Deliver,
+use crate::utils::{
+    record_skip, record_skips, record_users_without_sessions, render_notification_content,
+    Consumer,
 };
 use anyhow::Result;
 use async_trait::async_trait;
+use lapin::{message::Delivery, Channel, Connection};
+use stoat_otel::WideContextRepository;
+use tracing::Instrument;
 use revolt_database::{
     events::rabbit::*, util::bulk_permissions::BulkDatabasePermissionQuery, Database, Member,
     MessageFlagsValue,
 };
 use revolt_models::v0::{MessageFlags, PushNotification};
+use revolt_result::ToRevoltError;
 
+#[derive(Clone)]
+#[allow(unused)]
 pub struct MassMessageConsumer {
-    #[allow(dead_code)]
     db: Database,
-    authifier_db: authifier::Database,
-    conn: Option<Connection>,
-    channel: Option<Channel>,
-}
-
-impl Channeled for MassMessageConsumer {
-    fn get_connection(&self) -> Option<&Connection> {
-        if self.conn.is_none() {
-            None
-        } else {
-            Some(self.conn.as_ref().unwrap())
-        }
-    }
-
-    fn get_channel(&self) -> Option<&Channel> {
-        if self.channel.is_none() {
-            None
-        } else {
-            Some(self.channel.as_ref().unwrap())
-        }
-    }
-
-    fn set_connection(&mut self, conn: Connection) {
-        self.conn = Some(conn);
-    }
-
-    fn set_channel(&mut self, channel: Channel) {
-        self.channel = Some(channel)
-    }
+    connection: Arc<Connection>,
+    channel: Arc<Channel>,
 }
 
 impl MassMessageConsumer {
-    pub fn new(db: Database, authifier_db: authifier::Database) -> MassMessageConsumer {
-        MassMessageConsumer {
-            db,
-            authifier_db,
-            conn: None,
-            channel: None,
-        }
-    }
-
+    /// Returns how many pushes were queued
     async fn fire_notification_for_users(
-        &mut self,
+        &self,
         push: &PushNotification,
         users: &[String],
-    ) -> Result<()> {
-        if let Ok(sessions) = self
-            .authifier_db
-            .find_sessions_with_subscription(users)
-            .await
-        {
-            let config = revolt_config::config().await;
-            for session in sessions {
-                if let Some(sub) = session.subscription {
-                    let mut sendable = PayloadToService {
-                        notification: PayloadKind::MessageNotification(push.clone()),
-                        token: sub.auth,
-                        user_id: session.user_id,
-                        session_id: session.id,
-                        extras: HashMap::new(),
-                    };
+    ) -> Result<i64> {
+        let sessions = match self.db.fetch_sessions_with_subscription(users).await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                warn!(
+                    reason = "fetch_sessions_failed",
+                    error = ?error,
+                    users = ?users,
+                    "push notification dropped"
+                );
+                record_skips(users, "fetch_sessions_failed");
+                return Ok(0);
+            }
+        };
 
-                    let args: BasicPublishArguments;
+        record_users_without_sessions(users, &sessions);
 
-                    if sub.endpoint == "apn" {
-                        args = BasicPublishArguments::new(
-                            config.pushd.exchange.as_str(),
-                            config.pushd.apn.queue.as_str(),
-                        )
-                        .finish();
-                    } else if sub.endpoint == "fcm" {
-                        args = BasicPublishArguments::new(
-                            config.pushd.exchange.as_str(),
-                            config.pushd.fcm.queue.as_str(),
-                        )
-                        .finish();
-                    } else {
-                        // web push (vapid)
-                        args = BasicPublishArguments::new(
-                            config.pushd.exchange.as_str(),
-                            config.pushd.vapid.queue.as_str(),
-                        )
-                        .finish();
-                        sendable.extras.insert("p265dh".to_string(), sub.p256dh);
-                        sendable
-                            .extras
-                            .insert("endpoint".to_string(), sub.endpoint.clone());
-                    }
-
-                    let payload = serde_json::to_string(&sendable)?;
-
-                    publish_message(self, payload.into(), args).await;
-                }
+        let mut queued = 0;
+        for session in sessions {
+            let notification = PayloadKind::MessageNotification(push.clone());
+            if self.publish_push(notification, session).await? {
+                queued += 1;
             }
         }
 
-        Ok(())
+        Ok(queued)
+    }
+}
+
+#[async_trait]
+impl Consumer for MassMessageConsumer {
+    async fn create(
+        db: Database,
+        connection: Arc<Connection>,
+        channel: Arc<Channel>,
+    ) -> Self {
+        Self {
+            db,
+            connection,
+            channel,
+        }
     }
 
-    async fn consume_event(
-        &mut self,
-        _channel: &Channel,
-        _deliver: Deliver,
-        _basic_properties: BasicProperties,
-        content: Vec<u8>,
-    ) -> Result<()> {
+    fn channel(&self) -> &Arc<Channel> {
+        &self.channel
+    }
+
+    /// This consumer handles adding mentions for all the users affected by a mass mention ping, and then sends out push notifications.
+    async fn consume(&self, delivery: Delivery, context: &WideContextRepository) -> Result<()> {
+        let mut payload: MassMessageSentPayload = serde_json::from_slice(&delivery.data)?;
+        context.add("server_id", payload.server_id.clone());
+        context.add("notifications.count", payload.notifications.len() as i64);
         let config = revolt_config::config().await;
-        let content = String::from_utf8(content)?;
-        let payload: MassMessageSentPayload = serde_json::from_str(content.as_str())?;
+
+        for push in payload.notifications.iter_mut() {
+            if let Ok(body) = render_notification_content(push, &self.db)
+                .await
+                .to_internal_error()
+            {
+                push.raw_body = Some(push.body.clone());
+                push.body = body;
+            }
+        }
 
         debug!("Received mass message event");
 
         // We should only ever receive clumped messages from a single channel, so it's safe to reuse this many times.
         let mut query: Option<BulkDatabasePermissionQuery<'_>> = None;
+        let mut queued = 0;
+        let mut chunks = 0;
         let query_db = self.db.clone();
 
         for push in payload.notifications {
@@ -179,14 +148,14 @@ impl MassMessageConsumer {
                         let userids: Vec<String> =
                             chunk.iter().map(|member| member.id.user.clone()).collect();
 
-                        debug!("Userids in chunk: {:?}", userids);
+                        debug!(?userids, "Userids in chunk");
 
                         if let Err(err) = self
                             .db
                             .add_mention_to_many_unreads(push.channel.id(), &userids, &ack_chnl)
                             .await
                         {
-                            revolt_config::capture_error(&err);
+                            error!(error = ?err, "Failed to add mass mention to unreads");
                         }
 
                         // ignore anyone in this list
@@ -199,12 +168,33 @@ impl MassMessageConsumer {
                             .cloned()
                             .collect();
 
-                        debug!(
-                            "Userids after filter: {:?} (online: {:?}",
-                            target_users, online_users
+                        debug!(?target_users, ?online_users, "Userids after filter");
+
+                        let chunk_span = info_span!(
+                            "mass_mention.chunk",
+                            mention = "everyone",
+                            message_id = %push.message.id,
+                            channel_id = %push.message.channel,
+                            members = userids.len(),
+                            targets = target_users.len()
                         );
 
-                        self.fire_notification_for_users(&push, &target_users)
+                        if stoat_otel::extra_tracing() {
+                            let _guard = chunk_span.enter();
+                            for user_id in &userids {
+                                // directly mentioned users are notified by the regular message push
+                                if existing_mentions.contains(user_id) {
+                                    record_skip(user_id, None, "already_mentioned");
+                                } else if online_users.contains(user_id) {
+                                    record_skip(user_id, None, "online");
+                                }
+                            }
+                        }
+
+                        chunks += 1;
+                        queued += self
+                            .fire_notification_for_users(&push, &target_users)
+                            .instrument(chunk_span)
                             .await?;
 
                         if exhausted {
@@ -234,9 +224,8 @@ impl MassMessageConsumer {
                         }
 
                         let mut q = query.clone().members(&chunk);
-                        let viewing_members: Vec<String> = q
-                            .members_can_see_channel()
-                            .await
+                        let visibility = q.members_can_see_channel().await;
+                        let viewing_members: Vec<String> = visibility
                             .iter()
                             .filter_map(|(uid, viewable)| {
                                 if *viewable && !existing_mentions.contains(uid) {
@@ -247,10 +236,10 @@ impl MassMessageConsumer {
                             })
                             .collect();
 
-                        debug!("viewing members: {:?}", viewing_members);
+                        debug!(?viewing_members, "Viewing members");
 
                         let online = revolt_presence::filter_online(&viewing_members).await;
-                        debug!("online: {:?}", online);
+                        debug!(?online, "Online members");
 
                         let targets: Vec<String> = viewing_members
                             .iter()
@@ -258,35 +247,42 @@ impl MassMessageConsumer {
                             .cloned()
                             .collect();
 
-                        debug!("targets: {:?}", targets);
+                        debug!(?targets, "Targets");
 
-                        self.fire_notification_for_users(&push, &targets).await?;
+                        let chunk_span = info_span!(
+                            "mass_mention.chunk",
+                            mention = "roles",
+                            message_id = %push.message.id,
+                            channel_id = %push.message.channel,
+                            members = chunk.len(),
+                            targets = targets.len()
+                        );
+
+                        if stoat_otel::extra_tracing() {
+                            let _guard = chunk_span.enter();
+                            for (user_id, viewable) in &visibility {
+                                if !viewable {
+                                    record_skip(user_id, None, "cannot_view_channel");
+                                } else if existing_mentions.contains(user_id) {
+                                    record_skip(user_id, None, "already_mentioned");
+                                } else if online.contains(user_id) {
+                                    record_skip(user_id, None, "online");
+                                }
+                            }
+                        }
+
+                        chunks += 1;
+                        queued += self
+                            .fire_notification_for_users(&push, &targets)
+                            .instrument(chunk_span)
+                            .await?;
                     }
                 }
             }
         }
 
+        context.add("chunks.count", chunks);
+        context.add("pushes.queued", queued);
         Ok(())
-    }
-}
-
-#[allow(unused_variables)]
-#[async_trait]
-impl AsyncConsumer for MassMessageConsumer {
-    /// This consumer handles adding mentions for all the users affected by a mass mention ping, and then sends out push notifications
-    async fn consume(
-        &mut self,
-        channel: &Channel,
-        deliver: Deliver,
-        basic_properties: BasicProperties,
-        content: Vec<u8>,
-    ) {
-        if let Err(err) = self
-            .consume_event(channel, deliver, basic_properties, content)
-            .await
-        {
-            revolt_config::capture_anyhow(&err);
-            eprintln!("Failed to process mass message event: {err:?}");
-        }
     }
 }

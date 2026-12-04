@@ -1,6 +1,6 @@
 use revolt_result::Result;
 
-use crate::Emoji;
+use crate::{Emoji, PartialEmoji};
 use crate::EmojiParent;
 use crate::ReferenceDb;
 
@@ -28,6 +28,15 @@ impl AbstractEmojis for ReferenceDb {
             .ok_or_else(|| create_error!(NotFound))
     }
 
+    async fn fetch_emojis(&self, ids: &[String]) -> Result<Vec<Emoji>> {
+        let emojis = self.emojis.lock().await;
+        Ok(emojis
+            .values()
+            .filter(|emoji| ids.contains(&emoji.id))
+            .cloned()
+            .collect())
+    }
+
     /// Fetch emoji by their parent id
     async fn fetch_emoji_by_parent_id(&self, parent_id: &str) -> Result<Vec<Emoji>> {
         let emojis = self.emojis.lock().await;
@@ -52,6 +61,19 @@ impl AbstractEmojis for ReferenceDb {
             })
             .cloned()
             .collect())
+    }
+
+    /// Update emoji with new information
+    async fn update_emoji(&self, emoji_id: &str, partial: &PartialEmoji) -> Result<()> {
+        let mut emojis = self.emojis.lock().await;
+        if let Some(emoji) = emojis.get_mut(emoji_id) {
+            if let Some(name) = partial.name.clone() {
+                emoji.name = name;
+            }
+            Ok(())
+        } else {
+            Err(create_error!(NotFound))
+        }
     }
 
     /// Detach an emoji by its id

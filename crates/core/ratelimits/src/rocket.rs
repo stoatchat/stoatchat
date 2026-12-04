@@ -1,17 +1,16 @@
 use async_trait::async_trait;
 use log::info;
+use revolt_database::User;
 use rocket::fairing::{Fairing, Info, Kind};
 use rocket::http::uri::Origin;
 use rocket::http::{Method, Status};
 use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
 use rocket::{Data, Request, Response, State};
-use revolt_config::config;
 
+use revolt_database::util::ip::rocket::to_real_ip;
 use revolt_rocket_okapi::r#gen::OpenApiGenerator;
 use revolt_rocket_okapi::request::{OpenApiFromRequest, RequestHeaderInput};
-
-use authifier::models::Session;
 
 use crate::ratelimiter::RequestKind;
 use crate::ratelimiter::{RatelimitInformation, Ratelimiter};
@@ -25,27 +24,6 @@ impl RequestKind for RocketRequestKind {
 
 pub type RatelimitStorage = crate::ratelimiter::RatelimitStorage<RocketRequestKind>;
 
-/// Find the remote IP of the client
-fn to_ip(request: &'_ rocket::Request<'_>) -> String {
-    request
-        .remote()
-        .map(|x| x.ip().to_string())
-        .unwrap_or_default()
-}
-
-/// Find the actual IP of the client
-async fn to_real_ip(request: &'_ rocket::Request<'_>) -> String {
-    if config().await.api.security.trust_cloudflare {
-        request
-            .headers()
-            .get_one("CF-Connecting-IP")
-            .map(|x| x.to_string())
-            .unwrap_or_else(|| to_ip(request))
-    } else {
-        to_ip(request)
-    }
-}
-
 #[async_trait]
 impl<'r> FromRequest<'r> for Ratelimiter {
     type Error = Ratelimiter;
@@ -53,21 +31,32 @@ impl<'r> FromRequest<'r> for Ratelimiter {
     async fn from_request<'a>(request: &'r rocket::Request<'a>) -> Outcome<Self, Self::Error> {
         let ratelimiter = request
             .local_cache_async(async {
-                use rocket::outcome::Outcome;
-
                 let storage = request.guard::<&State<RatelimitStorage>>().await.unwrap();
 
-                let identifier = if let Outcome::Success(session) = request.guard::<Session>().await
-                {
-                    session.id
+                let user = request.guard::<User>().await.succeeded();
+
+                let identifier = if let Some(ref user) = user {
+                    user.id.clone()
                 } else {
                     to_real_ip(request).await
                 };
 
-                let (bucket, resource) = storage.resolver.resolve_bucket(request);
-                let limit = storage.resolver.resolve_bucket_limit(bucket);
+                let (bucket, resource) = storage
+                    .resolver
+                    .resolve_bucket(request, user.as_ref())
+                    .await;
+                let (limit, window) = storage
+                    .resolver
+                    .resolve_bucket_limit(bucket, user.as_ref())
+                    .await;
 
-                Ratelimiter::from(&storage.map, &identifier, limit, (bucket, resource))
+                Ratelimiter::from(
+                    &identifier,
+                    limit,
+                    window,
+                    (&storage.resolver.apply_bucket(bucket, resource), resource),
+                )
+                .await
             })
             .await;
 
@@ -124,6 +113,7 @@ impl Fairing for RatelimitFairing {
             limit,
             remaining,
             reset,
+            window: _,
         } = ratelimiter;
 
         response.set_raw_header("X-RateLimit-Limit", limit.to_string());

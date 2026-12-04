@@ -42,11 +42,11 @@ pub async fn fetch_self_servers(
             }
 
             servers.push(v0::FetchServerResponse::ServerWithChannels {
-                server: server.into(),
+                server: server.into(db).await,
                 channels: visible_channels,
             });
         } else {
-            servers.push(v0::FetchServerResponse::JustServer(server.into()))
+            servers.push(v0::FetchServerResponse::JustServer(server.into(db).await))
         }
     }
 

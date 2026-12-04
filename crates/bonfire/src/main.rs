@@ -1,7 +1,8 @@
 use std::env;
 
-use async_std::net::TcpListener;
+use revolt_database::AMQP;
 use revolt_presence::clear_region;
+use tokio::net::TcpListener;
 
 #[macro_use]
 extern crate log;
@@ -12,7 +13,7 @@ pub mod events;
 mod database;
 mod websocket;
 
-#[async_std::main]
+#[tokio::main]
 async fn main() {
     // Configure requirements for Bonfire.
     revolt_config::configure!(events);
@@ -24,6 +25,8 @@ async fn main() {
         clear_region(None).await;
     }
 
+    AMQP::new_auto().await;
+
     // Setup a TCP listener to accept WebSocket connections on.
     // By default, we bind to port 14703 on all interfaces.
     let bind = env::var("HOST").unwrap_or_else(|_| "0.0.0.0:14703".into());
@@ -33,7 +36,7 @@ async fn main() {
 
     // Start accepting new connections and spawn a client for each connection.
     while let Ok((stream, addr)) = listener.accept().await {
-        async_std::task::spawn(async move {
+        tokio::task::spawn(async move {
             info!("User connected from {addr:?}");
             websocket::client(database::get_db(), stream, addr).await;
             info!("User disconnected from {addr:?}");

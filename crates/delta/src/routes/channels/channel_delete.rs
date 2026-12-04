@@ -1,12 +1,18 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    Channel, Database, PartialChannel, User, AMQP,
+    voice::{
+        delete_voice_channel, is_in_voice_channel, remove_user_from_voice_channel,
+        UserVoiceChannel, VoiceClient,
+    },
+    AuditLogEntryAction, Channel, Database, PartialChannel, User, AMQP,
 };
 use revolt_models::v0;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
 use rocket::State;
 use rocket_empty::EmptyResponse;
+
+use crate::util::audit_log_reason::AuditLogReason;
 
 /// # Close Channel
 ///
@@ -15,8 +21,10 @@ use rocket_empty::EmptyResponse;
 #[delete("/<target>?<options..>")]
 pub async fn delete(
     db: &State<Database>,
+    voice_client: &State<VoiceClient>,
     amqp: &State<AMQP>,
     user: User,
+    reason: AuditLogReason,
     target: Reference<'_>,
     options: v0::OptionsChannelDelete,
 ) -> Result<EmptyResponse> {
@@ -26,34 +34,54 @@ pub async fn delete(
 
     permissions.throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
+    #[allow(deprecated)]
     match &channel {
-        Channel::SavedMessages { .. } => Err(create_error!(NoEffect)),
-        Channel::DirectMessage { .. } => channel
-            .update(
-                db,
-                PartialChannel {
-                    active: Some(false),
-                    ..Default::default()
-                },
-                vec![],
-            )
-            .await
-            .map(|_| EmptyResponse),
-        Channel::Group { .. } => channel
-            .remove_user_from_group(
-                db,
-                amqp,
-                &user,
-                None,
-                options.leave_silently.unwrap_or_default(),
-            )
-            .await
-            .map(|_| EmptyResponse),
-        Channel::TextChannel { .. } | Channel::VoiceChannel { .. } => {
-            permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
-            channel.delete(db).await.map(|_| EmptyResponse)
+        Channel::SavedMessages { .. } => Err(create_error!(NoEffect))?,
+        Channel::DirectMessage { .. } => {
+            channel
+                .update(
+                    db,
+                    PartialChannel {
+                        active: Some(false),
+                        ..Default::default()
+                    },
+                    vec![],
+                )
+                .await?
         }
-    }
+        Channel::Group { .. } => {
+            channel
+                .remove_user_from_group(
+                    db,
+                    amqp,
+                    &user,
+                    None,
+                    options.leave_silently.unwrap_or_default(),
+                )
+                .await?;
+
+            let user_voice_channel = UserVoiceChannel::from_channel(&channel);
+
+            if is_in_voice_channel(&user.id, &user_voice_channel).await? {
+                remove_user_from_voice_channel(voice_client, &user_voice_channel, &user.id).await?;
+            };
+        }
+        Channel::TextChannel { name, server, .. } => {
+            permissions.throw_if_lacking_channel_permission(ChannelPermission::ManageChannel)?;
+            channel.delete(db).await?;
+
+            AuditLogEntryAction::ChannelDelete {
+                channel: channel.id().to_string(),
+                name: name.clone(),
+            }
+            .insert(db, server.clone(), reason, user.id, None)
+            .await;
+
+            delete_voice_channel(voice_client, &UserVoiceChannel::from_channel(&channel)).await?;
+        }
+    };
+
+    Ok(EmptyResponse)
 }
 
 #[cfg(test)]
@@ -62,10 +90,11 @@ mod test {
     use revolt_database::{events::client::EventV1, Channel};
     use revolt_models::v0::DataCreateGroup;
     use rocket::http::{Header, Status};
+    use crate::util::test::PubSubTestHelper;
 
     #[rocket::async_test]
     async fn success_delete_group() {
-        let mut harness = TestHarness::new().await;
+        let harness = TestHarness::new().await;
         let (_, session, user) = harness.new_user().await;
 
         let group = Channel::create_group(
@@ -78,6 +107,8 @@ mod test {
         .await
         .expect("`Channel`");
 
+        let mut pubsub = PubSubTestHelper::new(group.id()).await;
+
         let response = harness
             .client
             .delete(format!("/channels/{}", group.id()))
@@ -88,8 +119,8 @@ mod test {
         assert_eq!(response.status(), Status::NoContent);
         drop(response);
 
-        harness
-            .wait_for_event(group.id(), |event| match event {
+        pubsub
+            .wait_for_event( |event| match event {
                 EventV1::ChannelDelete { id, .. } => id == group.id(),
                 _ => false,
             })
@@ -102,9 +133,10 @@ mod test {
 
     #[rocket::async_test]
     async fn success_delete_channel() {
-        let mut harness = TestHarness::new().await;
+        let harness = TestHarness::new().await;
         let (_, session, user) = harness.new_user().await;
         let (_, channels) = harness.new_server(&user).await;
+        let mut pubsub = PubSubTestHelper::new(channels[0].id()).await;
         let response = TestHarness::with_session(
             session,
             harness
@@ -114,8 +146,8 @@ mod test {
         .await;
         assert_eq!(response.status(), Status::NoContent);
         drop(response);
-        harness
-            .wait_for_event(channels[0].id(), |event| match event {
+        pubsub
+            .wait_for_event(|event| match event {
                 EventV1::ChannelDelete { id, .. } => id == channels[0].id(),
                 _ => false,
             })

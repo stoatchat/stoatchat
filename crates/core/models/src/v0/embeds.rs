@@ -19,6 +19,11 @@ auto_derived!(
         pub height: usize,
         /// Positioning and size
         pub size: ImageSize,
+        /// Whether the image is animated (GIF, APNG or animated WebP)
+        ///
+        /// `false` if this could not be determined
+        #[serde(default)]
+        pub animated: bool,
     }
 
     /// Video
@@ -51,6 +56,7 @@ auto_derived!(
 
     /// Information about special remote content
     #[serde(tag = "type")]
+    #[allow(clippy::large_enum_variant)]
     pub enum Special {
         /// No remote content
         None,
@@ -61,6 +67,8 @@ auto_derived!(
         /// YouTube video
         YouTube {
             id: String,
+            creator_name: Option<String>,
+            creator_url: Option<String>,
 
             #[serde(skip_serializing_if = "Option::is_none")]
             timestamp: Option<String>,
@@ -74,6 +82,27 @@ auto_derived!(
         Twitch {
             content_type: TwitchType,
             id: String,
+        },
+        /// X/Twitter post
+        XApp {
+            id: String,
+            text: String,
+            author_name: String,
+            author_handle: String,
+            author_url: String,
+            author_avatar_url: Option<String>,
+            created_timestamp: usize,
+
+            quote_id: Option<String>,
+            quote_text: Option<String>,
+            quote_author_handle: Option<String>,
+            quote_author_name: Option<String>,
+            quote_author_url: Option<String>,
+
+            replies: usize,
+            reposts: usize,
+            likes: usize,
+            views: usize,
         },
         /// Spotify track
         Spotify { content_type: String, id: String },
@@ -92,6 +121,10 @@ auto_derived!(
         },
         /// Streamable Video
         Streamable { id: String },
+        /// Gifbox
+        Gifbox {
+            poster_url: Option<String>,
+        }
     }
 
     /// Website metadata
@@ -165,35 +198,58 @@ auto_derived!(
     }
 );
 
+/// Truncate a string to at most `max_len` bytes without splitting a character
+fn truncate_on_char_boundary(s: &mut String, max_len: usize) {
+    if s.len() > max_len {
+        let mut end = max_len;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        s.truncate(end);
+    }
+}
+
 impl WebsiteMetadata {
     /// Truncate strings in metadata
     pub fn truncate(&mut self) {
         if let Some(s) = self.url.as_mut() {
-            s.truncate(256);
+            truncate_on_char_boundary(s, 256);
         }
 
         if let Some(s) = self.original_url.as_mut() {
-            s.truncate(256);
+            truncate_on_char_boundary(s, 256);
         }
 
         if let Some(s) = self.title.as_mut() {
-            s.truncate(100);
+            truncate_on_char_boundary(s, 100);
         }
 
         if let Some(s) = self.description.as_mut() {
-            s.truncate(1000);
+            truncate_on_char_boundary(s, 1000);
         }
 
         if let Some(s) = self.site_name.as_mut() {
-            s.truncate(32);
+            truncate_on_char_boundary(s, 32);
         }
 
         if let Some(s) = self.icon_url.as_mut() {
-            s.truncate(256);
+            truncate_on_char_boundary(s, 256);
         }
 
         if let Some(s) = self.colour.as_mut() {
-            s.truncate(32);
+            truncate_on_char_boundary(s, 32);
+        }
+
+        if let Some(Special::XApp {
+            text, quote_text, ..
+        }) = self.special.as_mut()
+        {
+            truncate_on_char_boundary(text, 1000);
+
+            if let Some(s) = quote_text.as_mut() {
+                truncate_on_char_boundary(s, 1000);
+            }
         }
     }
 

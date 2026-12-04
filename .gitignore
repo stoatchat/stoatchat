@@ -11,4 +11,8 @@ venv/
 .vercel
 .DS_Store
 
+livekit.yml
 .idea
+.vscode/launch.json
+.mise/config.local.toml
+docs/node_modules/

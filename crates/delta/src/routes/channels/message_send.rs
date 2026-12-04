@@ -1,10 +1,14 @@
-use chrono::{Duration, Utc};
+use std::time::Duration;
+
+use redis_kiss::{get_connection, redis, AsyncCommands};
+use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
 use revolt_database::{
     util::idempotency::IdempotencyKey, util::reference::Reference, Database, User,
 };
-use revolt_database::{Interactions, Message, AMQP};
+use revolt_database::{Channel, Interactions, Message, AMQP};
 use revolt_models::v0;
+use revolt_models::v0::ChannelSlowmode;
 use revolt_permissions::PermissionQuery;
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
@@ -57,17 +61,94 @@ pub async fn message_send(
         permissions.throw_if_lacking_channel_permission(ChannelPermission::UploadFiles)?;
     }
 
+    if !permissions.has_channel_permission(ChannelPermission::BypassSlowmode) {
+        if let Channel::TextChannel {
+            slowmode: Some(channel_slowmode),
+            id: channel_id,
+            ..
+        } = &channel
+        {
+            if *channel_slowmode > 0 {
+                if let Ok(conn) = get_connection().await {
+                    let mut conn = conn.into_inner();
+
+                    let slowmode_key = format!("slowmode:{}:{}", user.id, channel_id);
+
+                    // Atomic check-and-set: only set if absent and apply expiry in one command.
+                    let set_result: Option<String> = conn
+                        .set_options(
+                            &slowmode_key,
+                            "1", // The value doesn't matter, only the key's existence
+                            redis::SetOptions::default()
+                                .conditional_set(redis::ExistenceCheck::NX)
+                                .with_expiration(redis::SetExpiry::EX(*channel_slowmode as usize)),
+                        )
+                        .await
+                        .unwrap_or(None);
+
+                    if set_result.is_some() {
+                        let idx_key = format!("slowmode_idx:{}", user.id);
+                        conn.sadd::<_, _, ()>(&idx_key, channel_id.as_str())
+                            .await
+                            .ok();
+                        conn.expire::<_, ()>(&idx_key, *channel_slowmode as usize)
+                            .await
+                            .ok();
+                    }
+
+                    // If `set_result` is None, the `NX` condition failed because the key already exists.
+                    // This means the user is currently in slowmode.
+                    if set_result.is_none() {
+                        // Fetch the remaining TTL to accurately populate the retry_after field
+                        let ttl: i64 = conn.ttl(&slowmode_key).await.unwrap_or(0);
+
+                        // Redis returns positive integers for valid TTLs
+                        if ttl > 0 {
+                            EventV1::UserSlowmodes {
+                                slowmodes: vec![ChannelSlowmode {
+                                    channel_id: channel_id.to_string(),
+                                    duration: *channel_slowmode,
+                                    retry_after: ttl as u64,
+                                }],
+                            }
+                            .p(user.id.clone())
+                            .await;
+                            return Err(create_error!(InSlowmode {
+                                retry_after: ttl as u64
+                            }));
+                        }
+                    } else {
+                        EventV1::UserSlowmodes {
+                            slowmodes: vec![ChannelSlowmode {
+                                channel_id: channel_id.to_string(),
+                                duration: *channel_slowmode,
+                                retry_after: *channel_slowmode,
+                            }],
+                        }
+                        .p(user.id.clone())
+                        .await;
+                    }
+                }
+                // If Redis connection fails, just skip the slowmode check
+            }
+        }
+    }
+
     // Ensure interactions information is correct
     if let Some(interactions) = &data.interactions {
         let interactions: Interactions = interactions.clone().into();
-        interactions.validate(db, &permissions).await?;
+        interactions.validate(db, &channel, &permissions).await?;
     }
 
     // Disallow mentions for new users (TRUST-0: <12 hours age) in public servers
     let allow_mentions = if let Some(server) = query.server_ref() {
         if server.discoverable {
-            (Utc::now() - ulid::Ulid::from_string(&user.id).unwrap().datetime())
-                >= Duration::hours(12)
+            (ulid::Ulid::from_string(&user.id)
+                .unwrap()
+                .datetime()
+                .elapsed()
+                .expect("Time went backwards"))
+                >= Duration::from_hours(12)
         } else {
             true
         }
@@ -119,10 +200,13 @@ mod test {
     use revolt_database::{
         util::{idempotency::IdempotencyKey, reference::Reference},
         Channel, Member, Message, MessageFlagsValue, PartialChannel, PartialMember, Role, Server,
+        Session,
     };
     use revolt_models::v0::{self, DataCreateServerChannel, MessageFlags};
     use revolt_permissions::{ChannelPermission, OverrideField};
     use revolt_result::ErrorType;
+    use rocket::http::{ContentType, Header, Status};
+    use serde_json::Value;
 
     #[rocket::async_test]
     async fn message_mention_constraints() {
@@ -151,28 +235,20 @@ mod test {
                 name: "Hidden Channel".to_string(),
                 description: None,
                 nsfw: Some(false),
+                voice: None,
             },
             true,
         )
         .await
         .expect("Failed to make new channel");
 
-        let role = Role {
-            name: "Show Hidden Channel".to_string(),
-            permissions: OverrideField { a: 0, d: 0 },
-            colour: None,
-            hoist: false,
-            rank: 5,
-        };
-
-        let role_id = role
-            .create(&harness.db, &server.id)
+        let role = Role::create(&harness.db, &server, "Show Hidden Channel".to_string())
             .await
             .expect("Failed to create the role");
 
         let mut overrides = HashMap::new();
         overrides.insert(
-            role_id.clone(),
+            role.id.clone(),
             OverrideField {
                 a: (ChannelPermission::ViewChannel) as i64,
                 d: 0,
@@ -193,6 +269,8 @@ mod test {
                 d: ChannelPermission::ViewChannel as i64,
             }),
             last_message_id: None,
+            voice: None,
+            slowmode: None,
         };
         locked_channel
             .update(&harness.db, partial, vec![])
@@ -279,14 +357,17 @@ mod test {
             "Mention failed to be scrubbed when the user cannot see the channel"
         );
 
-        let second_member_roles = vec![role_id.clone()];
+        let second_member_roles = vec![role.id.clone()];
         let partial = PartialMember {
             id: None,
             joined_at: None,
             nickname: None,
+            pronouns: None,
             avatar: None,
             timeout: None,
             roles: Some(second_member_roles),
+            can_publish: None,
+            can_receive: None,
         };
         second_member
             .update(&harness.db, partial, vec![])
@@ -492,7 +573,7 @@ mod test {
         let (_, _, other_user) = harness.new_user().await;
         let (server, _) = harness.new_server(&user).await;
         let channel = harness.new_channel(&server).await;
-        let (role_id, _role) = harness
+        let role = harness
             .new_role(
                 &server,
                 1,
@@ -514,7 +595,7 @@ mod test {
             Some(&harness.amqp),
             channel.clone(),
             v0::DataMessageSend {
-                content: Some(format!("Mentioning @everyone and role <%{}>", &role_id)),
+                content: Some(format!("Mentioning @everyone and role <%{}>", &role.id)),
                 nonce: None,
                 attachments: None,
                 replies: None,
@@ -559,7 +640,7 @@ mod test {
             Some(&harness.amqp),
             channel.clone(),
             v0::DataMessageSend {
-                content: Some(format!("Mentioning `@everyone` and role `<%{}>`", &role_id)),
+                content: Some(format!("Mentioning `@everyone` and role `<%{}>`", &role.id)),
                 nonce: None,
                 attachments: None,
                 replies: None,
@@ -601,7 +682,7 @@ mod test {
             "Role mentions detected when inside codeblock"
         );
 
-        other_member.roles.push(role_id.clone());
+        other_member.roles.push(role.id.clone());
         harness
             .db
             .update_member(
@@ -611,8 +692,11 @@ mod test {
                     id: None,
                     joined_at: None,
                     nickname: None,
-                    roles: Some(vec![role_id.clone()]),
+                    pronouns: None,
+                    roles: Some(vec![role.id.clone()]),
                     timeout: None,
+                    can_publish: None,
+                    can_receive: None,
                 },
                 vec![],
             )
@@ -626,7 +710,7 @@ mod test {
             Some(&harness.amqp),
             channel.clone(),
             v0::DataMessageSend {
-                content: Some(format!("Mentioning @everyone and role <%{}>", &role_id)),
+                content: Some(format!("Mentioning @everyone and role <%{}>", &role.id)),
                 nonce: None,
                 attachments: None,
                 replies: None,
@@ -672,5 +756,95 @@ mod test {
             message_with_mentions.role_mentions.is_some(),
             "Message has no role mentions"
         );
+    }
+
+    async fn send_external_emoji(
+        harness: &TestHarness,
+        session: &Session,
+        channel: &Channel,
+        body: Value,
+    ) -> Status {
+        harness
+            .client
+            .post(format!("/channels/{}/messages", channel.id()))
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(body.to_string())
+            .dispatch()
+            .await
+            .status()
+    }
+
+    async fn assert_external_emoji_gated(field: &str, body: impl Fn(&str) -> Value) {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        let (other_server, _) = harness.new_server(&owner).await;
+        let emoji = harness.new_emoji(&other_server, &owner).await;
+
+        let (_, session, user) = harness.new_user().await;
+        Member::create(&harness.db, &server, &user, Some(channels))
+            .await
+            .expect("Failed to create member");
+
+        let allowed = harness.new_channel(&server).await;
+        let mut denied = harness.new_channel(&server).await;
+        denied
+            .update(
+                &harness.db,
+                PartialChannel {
+                    default_permissions: Some(OverrideField {
+                        a: 0,
+                        d: ChannelPermission::UseExternalEmojis as i64,
+                    }),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to deny UseExternalEmojis");
+
+        let body = body(&emoji.id);
+
+        assert_eq!(
+            send_external_emoji(&harness, &session, &allowed, body.clone()).await,
+            Status::Ok,
+            "Sending external emoji in {field} failed with UseExternalEmojis"
+        );
+        assert_eq!(
+            send_external_emoji(&harness, &session, &denied, body).await,
+            Status::Forbidden,
+            "Sent external emoji in {field} without UseExternalEmojis"
+        );
+    }
+
+    #[rocket::async_test]
+    async fn send_content_external_emoji() {
+        assert_external_emoji_gated("content", |id| json!({ "content": format!(":{id}:") }))
+            .await;
+    }
+
+    #[rocket::async_test]
+    async fn send_embed_description_external_emoji() {
+        assert_external_emoji_gated("embed description", |id| {
+            json!({ "embeds": [{ "description": format!(":{id}:") }] })
+        })
+        .await;
+    }
+
+    #[rocket::async_test]
+    async fn send_embed_title_external_emoji() {
+        assert_external_emoji_gated("embed title", |id| {
+            json!({ "embeds": [{ "title": format!(":{id}:") }] })
+        })
+        .await;
+    }
+
+    #[rocket::async_test]
+    async fn send_interactions_reactions_external_emoji() {
+        assert_external_emoji_gated("interactions.reactions", |id| {
+            json!({ "content": "react", "interactions": { "reactions": [id] } })
+        })
+        .await;
     }
 }

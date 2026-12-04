@@ -1,41 +1,35 @@
-use authifier::{
-    models::{Account, EmailVerification, Session},
-    Authifier,
-};
-use futures::StreamExt;
+use std::time::Duration;
+
+use futures::{FutureExt, StreamExt};
 use rand::Rng;
 use redis_kiss::redis::aio::PubSub;
+use revolt_database::util::email::normalise_email;
+use revolt_database::util::password::hash_password;
 use revolt_database::{
-    events::client::EventV1, Channel, Database, Member, Message, Server, User, AMQP,
+    AMQP, Bot, Channel, Database, Emoji, EmojiParent, Member, Message, PartialRole, Server, User,
+    events::client::EventV1,
 };
-use revolt_database::{util::idempotency::IdempotencyKey, Role};
+use revolt_database::{Account, EmailVerification, Session};
+use revolt_database::{Role, util::idempotency::IdempotencyKey};
 use revolt_models::v0;
 use revolt_permissions::OverrideField;
 use rocket::http::Header;
 use rocket::local::asynchronous::{Client, LocalRequest, LocalResponse};
+use rocket::tokio;
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 pub struct TestHarness {
     pub client: Client,
-    authifier: Authifier,
     pub db: Database,
     pub amqp: AMQP,
-    sub: PubSub,
-    event_buffer: Vec<(String, EventV1)>,
 }
 
 impl TestHarness {
     pub async fn new() -> TestHarness {
-        let config = revolt_config::config().await;
-
         let client = Client::tracked(crate::web().await)
             .await
             .expect("valid rocket instance");
-
-        let mut sub = redis_kiss::open_pubsub_connection()
-            .await
-            .expect("`PubSub`");
-
-        sub.psubscribe("*").await.unwrap();
 
         let db = client
             .rocket()
@@ -43,34 +37,8 @@ impl TestHarness {
             .expect("`Database`")
             .clone();
 
-        let authifier = client
-            .rocket()
-            .state::<Authifier>()
-            .expect("`Authifier`")
-            .clone();
-
-        let connection = amqprs::connection::Connection::open(
-            &amqprs::connection::OpenConnectionArguments::new(
-                &config.rabbit.host,
-                config.rabbit.port,
-                &config.rabbit.username,
-                &config.rabbit.password,
-            ),
-        )
-        .await
-        .unwrap();
-        let channel = connection.open_channel(None).await.unwrap();
-
-        let amqp = AMQP::new(connection, channel);
-
-        TestHarness {
-            client,
-            authifier,
-            db,
-            amqp,
-            sub,
-            event_buffer: vec![],
-        }
+        let amqp = AMQP::new_auto().await;
+        TestHarness { client, db, amqp }
     }
 
     pub fn rand_string() -> String {
@@ -93,11 +61,12 @@ impl TestHarness {
     }
 
     pub async fn account_from_user(&self, id: String) -> (Account, Session) {
+        let email = format!("{}@stoat.chat", TestHarness::rand_string());
         let account = Account {
             id,
-            email: format!("{}@revolt.chat", TestHarness::rand_string()),
-            password: Default::default(),
-            email_normalised: Default::default(),
+            email: email.clone(),
+            password: hash_password("password_insecure".to_string()).unwrap(),
+            email_normalised: normalise_email(email),
             deletion: None,
             disabled: false,
             lockout: None,
@@ -106,14 +75,10 @@ impl TestHarness {
             verification: EmailVerification::Verified,
         };
 
-        self.authifier
-            .database
-            .save_account(&account)
-            .await
-            .expect("`Account`");
+        self.db.save_account(&account).await.expect("`Account`");
 
         let session = account
-            .create_session(&self.authifier, String::new())
+            .create_session(&self.db, String::new())
             .await
             .expect("`Session`");
 
@@ -139,21 +104,26 @@ impl TestHarness {
         server: &Server,
         rank: i64,
         overrides: Option<OverrideField>,
-    ) -> (String, Role) {
-        let role = Role {
-            name: TestHarness::rand_string(),
-            permissions: overrides.unwrap_or(OverrideField { a: 0, d: 0 }),
-            rank,
-            colour: None,
-            hoist: false,
-        };
-
-        let id = role
-            .create(&self.db, &server.id)
+    ) -> Role {
+        let mut role = Role::create(&self.db, &server, TestHarness::rand_string())
             .await
             .expect("Failed to create test role");
 
-        (id, role)
+        if let Some(overrides) = overrides {
+            role.update(
+                &self.db,
+                &server.id,
+                PartialRole {
+                    permissions: Some(overrides),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("Failed to set test role overrides");
+        };
+
+        role
     }
 
     pub async fn new_channel(&self, server: &Server) -> Channel {
@@ -165,6 +135,7 @@ impl TestHarness {
                 name: "Test Channel".to_string(),
                 description: None,
                 nsfw: Some(false),
+                voice: None,
             },
             true,
         )
@@ -216,12 +187,90 @@ impl TestHarness {
             .await
     }
 
-    pub async fn wait_for_event<F>(&mut self, topic: &str, predicate: F) -> EventV1
+    pub async fn assert_email(&self, mailbox: &str) -> (Mail, String) {
+        // Wait a moment for maildev to catch the email
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let client = reqwest::Client::new();
+        let results = client
+            .get("http://localhost:14080/email")
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<Mail>>()
+            .await
+            .unwrap();
+
+        let re = regex::Regex::new(r"\[\[([A-Za-z0-9_-]*)\]\]").unwrap();
+
+        for entry in results.into_iter().rev() {
+            if entry.envelope.to[0].address == mailbox {
+                client
+                    .delete(format!("http://localhost:14080/delete/{}", &entry.id))
+                    .send()
+                    .await
+                    .unwrap();
+
+                let code = re.captures_iter(&entry.text).next().unwrap()[1].to_string();
+
+                return (entry, code);
+            }
+        }
+
+        panic!("Email not found.")
+    }
+
+    pub async fn new_bot(&self, user: &User,) -> (Bot, User) {
+        let (bot, bot_user) = Bot::create(&self.db, TestHarness::rand_string(), user, None)
+            .await
+            .expect("`Bot`");
+
+        (bot, bot_user)
+    }
+
+    pub async fn new_emoji(&self, server: &Server, creator: &User) -> Emoji {
+        let emoji = Emoji {
+            id: Ulid::new().to_string(),
+            parent: EmojiParent::Server {
+                id: server.id.clone(),
+            },
+            creator_id: creator.id.clone(),
+            name: "test_emoji".to_string(),
+            animated: false,
+            nsfw: false,
+        };
+
+        emoji.create(&self.db).await.expect("Failed to create emoji");
+        emoji
+    }
+}
+
+pub struct PubSubTestHelper {
+    sub: PubSub,
+    event_buffer: Vec<(String, EventV1)>,
+}
+
+impl PubSubTestHelper {
+    pub async fn new(topic: &str) -> Self {
+        let mut sub = redis_kiss::open_pubsub_connection()
+            .await
+            .expect("`PubSub`");
+
+        sub.subscribe(topic).await.unwrap();
+
+        PubSubTestHelper {
+            sub,
+            event_buffer: vec![],
+        }
+    }
+
+    pub async fn wait_for_event<F>(&mut self, predicate: F) -> EventV1
     where
         F: Fn(&EventV1) -> bool,
     {
-        for (msg_topic, event) in &self.event_buffer {
-            if topic == msg_topic && predicate(event) {
+        for (_, event) in &self.event_buffer {
+            if predicate(event) {
                 // does not remove from buffer
                 return event.clone();
             }
@@ -232,8 +281,19 @@ impl TestHarness {
             let msg_topic = item.get_channel_name();
             let payload: EventV1 = redis_kiss::decode_payload(&item).unwrap();
 
-            if topic == msg_topic && predicate(&payload) {
-                return payload;
+            if predicate(&payload) {
+                let matched = payload;
+
+                // Saw this used while chasing ghosts in the Redis stream, s/o Alice Ryhl
+                // Seems to be necessary when events on the same channel arrive too quickly
+                while let Some(Some(item)) = stream.next().now_or_never() {
+                    let msg_topic = item.get_channel_name().to_string();
+                    let payload: EventV1 = redis_kiss::decode_payload(&item).unwrap();
+
+                    self.event_buffer.push((msg_topic, payload));
+                }
+
+                return matched;
             }
 
             self.event_buffer.push((msg_topic.to_string(), payload));
@@ -245,12 +305,12 @@ impl TestHarness {
         unreachable!()
     }
 
-    pub async fn wait_for_message(&mut self, channel_id: &str) -> v0::Message {
+    pub async fn wait_for_message(&mut self) -> v0::Message {
         dbg!(&self.event_buffer);
 
         match self
-            .wait_for_event(channel_id, |event| match event {
-                EventV1::Message(v0::Message { channel, .. }) => channel == channel_id,
+            .wait_for_event(|event| match event {
+                EventV1::Message(v0::Message { channel, .. }) => !channel.trim().is_empty(),
                 _ => false,
             })
             .await
@@ -259,4 +319,23 @@ impl TestHarness {
             _ => unreachable!(),
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Mail {
+    pub id: String,
+    pub envelope: MailEnvelope,
+    pub subject: String,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MailEnvelope {
+    pub from: MailAddress,
+    pub to: Vec<MailAddress>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MailAddress {
+    pub address: String,
 }

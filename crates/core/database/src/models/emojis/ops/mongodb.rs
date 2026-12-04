@@ -1,7 +1,7 @@
 use bson::Document;
 use revolt_result::Result;
 
-use crate::Emoji;
+use crate::{Emoji, PartialEmoji};
 use crate::MongoDb;
 
 use super::AbstractEmojis;
@@ -18,6 +18,20 @@ impl AbstractEmojis for MongoDb {
     /// Fetch an emoji by its id
     async fn fetch_emoji(&self, id: &str) -> Result<Emoji> {
         query!(self, find_one_by_id, COL, id)?.ok_or_else(|| create_error!(NotFound))
+    }
+
+    /// Fetch emoji by their ids
+    async fn fetch_emojis(&self, ids: &[String]) -> Result<Vec<Emoji>> {
+        query!(
+        self,
+        find,
+        COL,
+        doc! {
+            "_id": {
+                "$in": ids
+            }
+        }
+    )
     }
 
     /// Fetch emoji by their parent id
@@ -44,6 +58,11 @@ impl AbstractEmojis for MongoDb {
                 }
             }
         )
+    }
+
+    /// Update emoji with new information
+    async fn update_emoji(&self, emoji_id: &str, partial: &PartialEmoji) -> Result<()> {
+        query!(self, update_one_by_id, COL, emoji_id, partial, vec![], None).map(|_| ())
     }
 
     /// Detach an emoji by its id

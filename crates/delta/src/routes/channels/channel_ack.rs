@@ -1,6 +1,6 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    Database, User,
+    Database, User, AMQP,
 };
 use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
 use revolt_result::{create_error, Result};
@@ -14,6 +14,7 @@ use rocket_empty::EmptyResponse;
 #[put("/<target>/ack/<message>")]
 pub async fn ack(
     db: &State<Database>,
+    amqp: &State<AMQP>,
     user: User,
     target: Reference<'_>,
     message: Reference<'_>,
@@ -29,7 +30,7 @@ pub async fn ack(
         .throw_if_lacking_channel_permission(ChannelPermission::ViewChannel)?;
 
     channel
-        .ack(&user.id, message.id)
+        .ack(&user.id, message.id, amqp)
         .await
         .map(|_| EmptyResponse)
 }
@@ -40,11 +41,13 @@ mod test {
     use revolt_database::{events::client::EventV1, Channel};
     use revolt_models::v0::DataCreateGroup;
     use rocket::http::{Header, Status};
+    use crate::util::test::PubSubTestHelper;
 
     #[rocket::async_test]
     async fn success_ack_channel() {
-        let mut harness = TestHarness::new().await;
+        let harness = TestHarness::new().await;
         let (_, session, user) = harness.new_user().await;
+        let mut pubsub = PubSubTestHelper::new(&format!("{}!", user.id)).await;
 
         let group = Channel::create_group(
             &harness.db,
@@ -67,8 +70,8 @@ mod test {
         assert_eq!(response.status(), Status::NoContent);
         drop(response);
 
-        let event = harness
-            .wait_for_event(&format!("{}!", user.id), |event| match event {
+        let event = pubsub
+            .wait_for_event(|event| match event {
                 EventV1::ChannelAck { id, .. } => id == group.id(),
                 _ => false,
             })

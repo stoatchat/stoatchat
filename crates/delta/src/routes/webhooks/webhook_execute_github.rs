@@ -1,12 +1,12 @@
-use revolt_database::{util::reference::Reference, Database, Message, AMQP};
+use revolt_database::{AMQP, Database, Message, util::reference::Reference};
 use revolt_models::v0::{MessageAuthor, SendableEmbed, Webhook};
-use revolt_result::{create_error, Error, Result};
+use revolt_result::{Error, Result, create_error};
 use revolt_rocket_okapi::{
-    gen::OpenApiGenerator,
+    r#gen::OpenApiGenerator,
     request::{OpenApiFromRequest, RequestHeaderInput},
     revolt_okapi::openapi3::{MediaType, Parameter, ParameterValue},
 };
-use rocket::{http::Status, request::FromRequest, Request, State};
+use rocket::{Request, State, http::Status, request::FromRequest};
 use schemars::schema::SchemaObject;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,7 @@ pub struct GithubUser {
     name: Option<String>,
     email: Option<String>,
     login: String,
-    id: u32,
+    id: u64,
     node_id: String,
     avatar_url: String,
     gravatar_id: String,
@@ -76,7 +76,7 @@ pub struct GithubRepositoryPermissions {
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema)]
 pub struct GithubRepository {
-    id: u32,
+    id: u64,
     node_id: String,
     name: String,
     full_name: String,
@@ -210,14 +210,13 @@ pub struct GithubComment {
     commit_id: Option<String>,
     created_at: Value,
     html_url: String,
-    id: u32,
+    id: u64,
     line: Option<u32>,
     node_id: String,
     path: Option<String>,
     position: Option<u32>,
     reactions: Option<GithubReactions>,
     updated_at: Value,
-    url: String,
     user: GithubUser,
 }
 
@@ -226,15 +225,15 @@ pub struct GithubDiscussionComment {
     #[serde(flatten)]
     comment: GithubComment,
     child_comment_count: u32,
-    parent_id: Option<u32>,
+    parent_id: Option<u64>,
     repository_url: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema)]
 pub struct GithubDiscussionCategory {
-    id: u32,
+    id: u64,
     node_id: String,
-    repository_id: u32,
+    repository_id: u64,
     emoji: String,
     name: String,
     description: String,
@@ -252,7 +251,7 @@ pub struct GithubDiscussion {
     answer_chosen_at: Value, // ??
     answer_chosen_by: Value, // ??
     html_url: String,
-    id: u32,
+    id: u64,
     node_id: String,
     number: u32,
     title: String,
@@ -299,12 +298,12 @@ pub struct GithubMilestone {
     url: String,
     html_url: String,
     labels_url: String,
-    id: u32,
+    id: u64,
     node_id: String,
     number: u32,
     state: String,
     title: String,
-    description: String,
+    description: Option<String>,
     creator: Option<GithubUser>,
     open_issues: u32,
     closed_issues: u32,
@@ -333,9 +332,9 @@ pub struct GithubAppPermissions {
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema)]
 pub struct GithubApp {
-    id: u32,
+    id: u64,
     slug: String,
-    node_is: String,
+    node_id: String,
     owner: Option<GithubUser>,
     name: String,
     description: Option<String>,
@@ -354,7 +353,7 @@ pub struct GithubApp {
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema)]
 pub struct GithubIssue {
-    id: u32,
+    id: u64,
     node_id: String,
     url: String,
     repository_url: String,
@@ -366,7 +365,6 @@ pub struct GithubIssue {
     state: String,
     state_reason: Option<String>,
     user: Option<GithubUser>,
-    labels: Vec<String>,
     assignee: Option<GithubUser>,
     assignees: Vec<GithubUser>,
     milestone: Option<GithubMilestone>,
@@ -469,10 +467,10 @@ pub struct ForkEvent {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GithubTeam {
-    id: u32,
+    id: u64,
     node_id: String,
     url: String,
-    hmtl_url: String,
+    html_url: String,
     name: String,
     slug: String,
     description: Option<String>,
@@ -487,7 +485,7 @@ pub struct GithubTeam {
 pub struct GithubHead {
     label: String,
     r#ref: String,
-    repo: GithubRepository,
+    repo: Option<GithubRepository>,
     sha: String,
     user: Option<GithubUser>,
 }
@@ -521,7 +519,7 @@ pub struct GithubAutoMerge {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GithubPullRequest {
     url: String,
-    id: u32,
+    id: u64,
     node_id: String,
     html_url: String,
     diff_url: String,
@@ -689,11 +687,23 @@ const LIGHT_ORANGE: &str = "#d9916d";
 // for future use
 // const WHITE: &str = "#c3e1c3";
 
-fn shorten_text(text: &str, length: usize) -> String {
-    if text.len() < length {
-        text.to_string()
+fn shorten_single_line_text(text: &str, length: usize) -> String {
+    if text.contains('\n') {
+        let text = text.split('\n').next().unwrap();
+
+        format!("{}...", &text[..text.len().min(length) - 3])
+    } else if text.len() > length {
+        format!("{}...", &text[..length - 3])
     } else {
-        format!("{}...", &text[0..length])
+        text.to_string()
+    }
+}
+
+fn shorten_text(text: &str, length: usize) -> String {
+    if text.len() >= length {
+        format!("{}...", &text[..length - 3])
+    } else {
+        text.to_string()
     }
 }
 
@@ -701,7 +711,7 @@ fn safe_from_str<T: for<'de> Deserialize<'de>>(data: &str) -> Result<T> {
     match serde_json::from_str(data) {
         Ok(output) => Ok(output),
         Err(err) => {
-            log::error!("{err:?}");
+            revolt_config::capture_internal_error!(err);
             Err(create_error!(InvalidOperation))
         }
     }
@@ -753,12 +763,12 @@ pub async fn webhook_execute_github(
     db: &State<Database>,
     amqp: &State<AMQP>,
     webhook_id: Reference<'_>,
-    token: String,
+    token: &str,
     event: EventHeader<'_>,
     data: String,
 ) -> Result<()> {
     let webhook = webhook_id.as_webhook(db).await?;
-    webhook.assert_token(&token)?;
+    webhook.assert_token(token)?;
 
     let channel = db.fetch_channel(&webhook.channel_id).await?;
     let event = convert_event(&data, &event)?;
@@ -824,7 +834,7 @@ pub async fn webhook_execute_github(
                                 "[`{}`]({}) {} - {}",
                                 &commit.id[0..=7],
                                 commit.url,
-                                shorten_text(&commit.message, 50),
+                                shorten_single_line_text(&commit.message, 50),
                                 commit.author.name
                             )
                         })
@@ -897,10 +907,11 @@ pub async fn webhook_execute_github(
                 url: Some(event.sender.html_url),
                 title: Some(event.sender.login),
                 description: Some(format!(
-                    "#### [{}] New discussion #{}: {}\n{}",
+                    "#### [[{}] New discussion #{}: {}]({})\n{}",
                     event.repository.full_name,
                     discussion.number,
                     discussion.title,
+                    discussion.html_url,
                     shorten_text(&discussion.body, 450)
                 )),
                 colour: Some(LIGHT_ORANGE.to_string()),
@@ -911,10 +922,11 @@ pub async fn webhook_execute_github(
                 url: Some(answer.comment.user.html_url),
                 title: Some(answer.comment.user.login),
                 description: Some(format!(
-                    "#### [{}] discussion #{} marked answered: {}\n{}",
+                    "#### [[{}] Discussion #{} marked answered: {}]({})\n{}",
                     event.repository.full_name,
                     discussion.number,
                     discussion.title,
+                    answer.comment.html_url,
                     shorten_text(&answer.comment.body, 450)
                 )),
                 colour: Some(LIGHT_ORANGE.to_string()),
@@ -930,10 +942,11 @@ pub async fn webhook_execute_github(
                 url: Some(comment.comment.user.html_url),
                 title: Some(comment.comment.user.login),
                 description: Some(format!(
-                    "[{}] New comment on discussion #{}: {}\n{}",
+                    "#### [[{}] New comment on discussion #{}: {}]({})\n{}",
                     event.repository.full_name,
                     discussion.number,
                     discussion.title,
+                    comment.comment.html_url,
                     shorten_text(&comment.comment.body, 450)
                 )),
                 colour: Some(LIGHT_ORANGE.to_string()),
@@ -985,7 +998,7 @@ pub async fn webhook_execute_github(
                 title: Some(event.sender.login),
                 description: Some(format!(
                     "#### [[{}] Issue Reopened #{}: {}]({})",
-                    event.repository.full_name, issue.number, issue.html_url, issue.title
+                    event.repository.full_name, issue.number, issue.title, issue.html_url
                 )),
                 colour: Some(GREEN.to_string()),
                 ..Default::default()
@@ -1002,7 +1015,7 @@ pub async fn webhook_execute_github(
                     event.repository.full_name,
                     issue.number,
                     issue.title,
-                    issue.html_url,
+                    comment.html_url,
                     shorten_text(&comment.body, 450)
                 )),
                 colour: Some(LIGHT_ORANGE.to_string()),

@@ -2,32 +2,66 @@ name: Docker Test & Publish
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "scripts/build-image-layer.sh"
+      - "Dockerfile"
+      - "**/Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/docker.yaml"
     tags:
       - "*"
   pull_request:
-    branches:
-      - "main"
-    paths:
-      - "Dockerfile"
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-test-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-slim
+    outputs:
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v3
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            docker:
+              - 'Dockerfile'
+              - '**/Dockerfile'
+              - '.dockerignore'
+              - 'scripts/build-image-layer.sh'
+              - 'scripts/publish-debug-image.sh'
+
   base:
-    name: Test base image build
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    name: Test base image build (fork)
+    runs-on: arc-runner-set
+    needs: changes
+    if: github.event_name == 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
       # Configure build environment
       - name: Checkout
+        if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@v3
+
       - name: Set up Docker Buildx
+        if: needs.changes.outputs.docker == 'true'
         uses: docker/setup-buildx-action@v2
 
       # Build the image
       - name: Build base image
+        if: needs.changes.outputs.docker == 'true'
         uses: docker/build-push-action@v4
         with:
           context: .
@@ -38,8 +72,8 @@ jobs:
           cache-to: type=gha,scope=buildx-base-multi-arch,mode=max
 
   publish:
-    runs-on: self-hosted
-    if: github.event_name != 'pull_request'
+    runs-on: arc-runner-set
+    if: ${{ github.event_name != 'pull_request' && !(github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'chore(release):')) }}
     name: Publish Docker images
     steps:
       # Configure build environment
@@ -56,6 +90,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Determine whether this is the latest release
+        id: release
+        run: |
+          newest=$(git -c versionsort.suffix=-rc ls-remote --tags --refs --sort=-v:refname origin 'v*' \
+            | awk '{print $2}' | grep -v -- '-rc\.' | head -n1)
+          echo "latest=$([[ "$GITHUB_REF" == "$newest" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Determine base image tag
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "tag=pr-${{ github.event.number }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
       # Build the image
       - name: Build base image
         uses: docker/build-push-action@v4
@@ -63,7 +113,9 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository_owner }}/base:latest
+          tags: ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
+          cache-from: type=gha,scope=buildx-base-multi-arch
+          cache-to: type=gha,scope=buildx-base-multi-arch,mode=max
 
       # stoatchat/api
       - name: Docker meta
@@ -72,6 +124,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/api
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -81,7 +134,7 @@ jobs:
           file: crates/delta/Dockerfile
           tags: ${{ steps.meta-delta.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-delta.outputs.labels }}
 
       # stoatchat/events
@@ -91,6 +144,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/events
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -100,7 +154,7 @@ jobs:
           file: crates/bonfire/Dockerfile
           tags: ${{ steps.meta-bonfire.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-bonfire.outputs.labels }}
 
       # stoatchat/file-server
@@ -110,6 +164,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/file-server
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -119,7 +174,7 @@ jobs:
           file: crates/services/autumn/Dockerfile
           tags: ${{ steps.meta-autumn.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-autumn.outputs.labels }}
 
       # stoatchat/proxy
@@ -129,6 +184,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/proxy
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -138,7 +194,7 @@ jobs:
           file: crates/services/january/Dockerfile
           tags: ${{ steps.meta-january.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-january.outputs.labels }}
 
       # stoatchat/gifbox
@@ -148,6 +204,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/gifbox
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -157,7 +214,7 @@ jobs:
           file: crates/services/gifbox/Dockerfile
           tags: ${{ steps.meta-gifbox.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-gifbox.outputs.labels }}
 
       # stoatchat/crond
@@ -167,6 +224,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/crond
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -176,7 +234,7 @@ jobs:
           file: crates/daemons/crond/Dockerfile
           tags: ${{ steps.meta-crond.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-crond.outputs.labels }}
 
       # stoatchat/pushd
@@ -186,6 +244,7 @@ jobs:
         with:
           images: |
             ghcr.io/stoatchat/pushd
+          flavor: latest=${{ steps.release.outputs.latest }}
       - name: Publish
         uses: docker/build-push-action@v4
         with:
@@ -195,5 +254,25 @@ jobs:
           file: crates/daemons/pushd/Dockerfile
           tags: ${{ steps.meta-pushd.outputs.tags }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:latest
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
           labels: ${{ steps.meta-pushd.outputs.labels }}
+
+      # stoatchat/voice-ingress
+      - name: Docker meta
+        id: meta-voice-ingress
+        uses: docker/metadata-action@v4
+        with:
+          images: |
+            ghcr.io/stoatchat/voice-ingress
+          flavor: latest=${{ steps.release.outputs.latest }}
+      - name: Publish
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          file: crates/daemons/voice-ingress/Dockerfile
+          tags: ${{ steps.meta-voice-ingress.outputs.tags }}
+          build-args: |
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/base:${{ steps.base.outputs.tag }}
+          labels: ${{ steps.meta-voice-ingress.outputs.labels }}

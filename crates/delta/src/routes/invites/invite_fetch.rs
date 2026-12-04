@@ -23,19 +23,12 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
                     name,
                     description,
                     ..
-                }
-                | Channel::VoiceChannel {
-                    id,
-                    server,
-                    name,
-                    description,
-                    ..
                 } => {
                     let server = db.fetch_server(&server).await?;
 
                     v0::InviteResponse::Server {
                         code: target.id.to_string(),
-                        member_count: db.fetch_member_count(&server.id).await? as i64,
+                        member_count: server.get_approximate_member_count(db).await as i64,
                         server_id: server.id,
                         server_name: server.name,
                         server_icon: server.icon.map(|f| f.into()),
@@ -81,9 +74,7 @@ pub async fn fetch(db: &State<Database>, target: Reference<'_>) -> Result<Json<v
 mod test {
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{Channel, Server};
-    use revolt_models::v0::{
-        DataCreateGroup, DataCreateServerChannel, Invite, InviteResponse, LegacyServerChannelType,
-    };
+    use revolt_models::v0::{DataCreateGroup, DataCreateInvite, DataCreateServerChannel, Invite, InviteResponse, LegacyServerChannelType};
     use rocket::http::Status;
 
     #[rocket::async_test]
@@ -104,7 +95,11 @@ mod test {
             session,
             harness
                 .client
-                .post(format!("/channels/{}/invites", group.id())),
+                .post(format!("/channels/{}/invites", group.id()))
+                .json(&DataCreateInvite {
+                    max_uses: None,
+                    expires: None,
+                }),
         )
         .await;
         assert_eq!(create_response.status(), Status::Ok);
@@ -156,7 +151,11 @@ mod test {
             session,
             harness
                 .client
-                .post(format!("/channels/{}/invites", channel.id())),
+                .post(format!("/channels/{}/invites", channel.id()))
+                .json(&DataCreateInvite {
+                    max_uses: None,
+                    expires: None,
+                }),
         )
         .await;
         assert_eq!(create_response.status(), Status::Ok);
@@ -202,6 +201,7 @@ mod test {
                 name: "Voice Channel".to_string(),
                 description: None,
                 nsfw: Some(false),
+                voice: None
             },
             true,
         )
@@ -211,7 +211,11 @@ mod test {
             session,
             harness
                 .client
-                .post(format!("/channels/{}/invites", channel.id())),
+                .post(format!("/channels/{}/invites", channel.id()))
+                .json(&DataCreateInvite {
+                    max_uses: None,
+                    expires: None,
+                }),
         )
         .await;
         assert_eq!(create_response.status(), Status::Ok);
