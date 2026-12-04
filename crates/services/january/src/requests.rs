@@ -383,17 +383,6 @@ impl Request {
             EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
 
             Ok(embed)
-        } else if let Some(match_) = RE_URL_INSTAGRAM.captures(&url)
-            && !config().await.january.instagram_embed_proxy.is_empty()
-        {
-            let proxy_base = config().await.january.instagram_embed_proxy.clone();
-            let path = &match_[1];
-            let embed =
-                specialty::SpecialtySitesGenerator::instagram(&url, path, &proxy_base).await?;
-
-            EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
-
-            Ok(embed)
         } else {
             if let Some(captures) = RE_URL_REDDIT_POST.captures(&url) {
                 if let Ok(embed) =
@@ -405,48 +394,65 @@ impl Request {
                 }
             }
 
-            let request = Request::new_from_str(&url).await?;
-            let embed = match (request.mime.type_(), request.mime.subtype()) {
-                (_, mime::HTML) => {
-                    let content_type = request
-                        .response
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<Mime>().ok());
-
-                    let encoding_name = content_type
-                        .as_ref()
-                        .and_then(|mime| mime.get_param("charset").map(|charset| charset.as_str()))
-                        .unwrap_or("utf-8");
-
-                    let encoding =
-                        Encoding::for_label(encoding_name.as_bytes()).unwrap_or(&UTF_8_INIT);
-
-                    let bytes = report_internal_error!(request.response.bytes().await)?;
-                    let (text, _, _) = encoding.decode(&bytes);
-
-                    crate::website_embed::create_website_embed(&url, &text)
-                        .await
-                        .map(Embed::Website)
-                        .unwrap_or_default()
+            let direct_result = Request::fetch_direct_embed(&url).await;
+            let embed = match direct_result {
+                Ok(embed) if !needs_instagram_fallback(&url, &embed) => embed,
+                direct_result => {
+                    if let Some(fallback) = try_instagram_proxy_fallback(&url).await {
+                        fallback
+                    } else {
+                        direct_result?
+                    }
                 }
-                (mime::IMAGE, _) => {
-                    Request::fetch_image_metadata(&url, Some(request), ImageSize::Large)
-                        .await
-                        .map(|res| res.map(Embed::Image).unwrap_or_default())
-                        .unwrap_or_default()
-                }
-                (mime::VIDEO, _) => Request::fetch_video_metadata(&url, Some(request))
-                    .await
-                    .map(|res| res.map(Embed::Video).unwrap_or_default())
-                    .unwrap_or_default(),
-                _ => Embed::None,
             };
 
             EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
             Ok(embed)
         }
+    }
+
+    /// Fetch and parse an embed directly from a URL
+    async fn fetch_direct_embed(url: &str) -> Result<Embed> {
+        let request = Request::new_from_str(url).await?;
+        let embed = match (request.mime.type_(), request.mime.subtype()) {
+            (_, mime::HTML) => {
+                let content_type = request
+                    .response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<Mime>().ok());
+
+                let encoding_name = content_type
+                    .as_ref()
+                    .and_then(|mime| mime.get_param("charset").map(|charset| charset.as_str()))
+                    .unwrap_or("utf-8");
+
+                let encoding =
+                    Encoding::for_label(encoding_name.as_bytes()).unwrap_or(&UTF_8_INIT);
+
+                let bytes = report_internal_error!(request.response.bytes().await)?;
+                let (text, _, _) = encoding.decode(&bytes);
+
+                crate::website_embed::create_website_embed(url, &text)
+                    .await
+                    .map(Embed::Website)
+                    .unwrap_or_default()
+            }
+            (mime::IMAGE, _) => {
+                Request::fetch_image_metadata(url, Some(request), ImageSize::Large)
+                    .await
+                    .map(|res| res.map(Embed::Image).unwrap_or_default())
+                    .unwrap_or_default()
+            }
+            (mime::VIDEO, _) => Request::fetch_video_metadata(url, Some(request))
+                .await
+                .map(|res| res.map(Embed::Video).unwrap_or_default())
+                .unwrap_or_default(),
+            _ => Embed::None,
+        };
+
+        Ok(embed)
     }
 
     /// Send a new request to a service
@@ -617,5 +623,35 @@ impl Request {
             ip: resolved_address.unwrap(),
             blocked: false,
         })
+    }
+}
+
+/// Whether a direct Instagram embed result is empty/unusable and should fall back to the proxy
+fn needs_instagram_fallback(url: &str, embed: &Embed) -> bool {
+    if !RE_URL_INSTAGRAM.is_match(url) {
+        return false;
+    }
+
+    match embed {
+        Embed::None => true,
+        Embed::Website(meta) => {
+            meta.image.is_none() && meta.video.is_none() && meta.description.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Try generating an Instagram embed via the configured fallback proxy
+async fn try_instagram_proxy_fallback(url: &str) -> Option<Embed> {
+    let captures = RE_URL_INSTAGRAM.captures(url)?;
+    let proxy_base = config().await.january.instagram_embed_proxy.clone();
+    if proxy_base.is_empty() {
+        return None;
+    }
+
+    let path = &captures[1];
+    match specialty::SpecialtySitesGenerator::instagram(url, path, &proxy_base).await {
+        Ok(embed) if !matches!(embed, Embed::None) => Some(embed),
+        _ => None,
     }
 }
