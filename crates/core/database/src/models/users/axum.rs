@@ -1,50 +1,79 @@
-use axum::{extract::{FromRef, FromRequestParts}, http::request::Parts};
+use axum::{
+    extract::{FromRef, FromRequestParts},
+    http::request::Parts,
+};
 
-use revolt_config::config;
-use revolt_models::v0;
-use revolt_result::{create_error, Error, Result};
+use revolt_result::{Error, Result, create_error};
 
-use crate::{util::oauth2, Database, OAuth2Scope, User};
+use crate::{Authentication, Database, User, util::oauth2};
 
+/// Resolves who the request is authenticated as.
+#[async_trait::async_trait]
+impl<S> FromRequestParts<S> for Authentication
+where
+    Database: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Authentication> {
+        if let Some(cached) = parts.extensions.get::<Result<Authentication>>() {
+            return cached.clone();
+        }
+
+        let db = Database::from_ref(state);
+
+        let authentication =
+            if let Some(Ok(bot_token)) = parts.headers.get("x-bot-token").map(|v| v.to_str()) {
+                match db.fetch_bot_by_token(bot_token).await {
+                    Ok(bot) => db.fetch_user(&bot.id).await.map(Authentication::Bot),
+                    Err(err) => Err(err),
+                }
+            } else if let Some(Ok(session_token)) =
+                parts.headers.get("x-session-token").map(|v| v.to_str())
+            {
+                match db.fetch_session_by_token(session_token).await {
+                    Ok(session) => db
+                        .fetch_user(&session.user_id)
+                        .await
+                        .map(Authentication::Session),
+                    Err(err) => Err(err),
+                }
+            } else if let Some(Ok(oauth_token)) = parts
+                .headers
+                .get("x-oauth2-token")
+                .map(|v| v.to_str())
+                .or_else(|| parts.headers.get("authorization").map(|v| v.to_str()))
+                && let Some(oauth_token) = oauth_token.strip_prefix("Bearer ")
+            {
+                oauth2::authenticate(&db, oauth_token)
+                    .await
+                    .map(|(user, claims)| Authentication::OAuth2 { user, claims })
+            } else {
+                Err(create_error!(NotAuthenticated))
+            };
+
+        parts.extensions.insert(authentication.clone());
+
+        authentication
+    }
+}
+
+/// A user authenticated with a session or bot token.
+///
+/// OAuth2 tokens are rejected, routes which accept them use `ScopedUser` instead.
 #[async_trait::async_trait]
 impl<S> FromRequestParts<S> for User
 where
     Database: FromRef<S>,
-    S: Send + Sync
+    S: Send + Sync,
 {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<User> {
-        let db = Database::from_ref(state);
-
-        if let Some(Ok(bot_token)) = parts.headers.get("x-bot-token").map(|v| v.to_str()) {
-            let bot = db.fetch_bot_by_token(bot_token).await?;
-            db.fetch_user(&bot.id).await
-        } else if let Some(Ok(session_token)) =
-            parts.headers.get("x-session-token").map(|v| v.to_str())
-        {
-            let session = db.fetch_session_by_token(session_token).await?;
-            db.fetch_user(&session.user_id).await
-        } else if let Some(Ok(header_oauth_token)) = parts.headers.get("x-oauth2-token").map(|v| v.to_str()) {
-            let config = config().await;
-
-            let claims = oauth2::decode_token(
-                &config.api.security.token_secret,
-                header_oauth_token,
-            ).map_err(|_| create_error!(NotAuthenticated))?;
-
-            let required_scope: v0::OAuth2Scope = parts.extensions.get::<OAuth2Scope>()
-                .copied()
-                .ok_or_else(|| create_error!(NotAuthenticated))?
-                .into();
-
-            if claims.scopes.contains(&v0::OAuth2Scope::Full) || claims.scopes.contains(&required_scope) {
-                db.fetch_user(&claims.sub).await
-            } else {
-                Err(create_error!(MissingScope { scope: required_scope.to_string() }))
-            }
-        } else {
-            Err(create_error!(NotAuthenticated))
+        match Authentication::from_request_parts(parts, state).await? {
+            Authentication::Session(user) | Authentication::Bot(user) => Ok(user),
+            Authentication::OAuth2 { .. } => Err(create_error!(NotAuthenticated)),
         }
     }
 }

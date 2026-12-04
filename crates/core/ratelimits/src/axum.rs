@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use revolt_database::{Database, User, util::ip::axum::to_real_ip};
+use revolt_database::{Authentication, Database, util::ip::axum::to_real_ip};
 
 use crate::ratelimiter::{RatelimitInformation, Ratelimiter, RequestKind};
 
@@ -37,12 +37,14 @@ where
         {
             let storage = RatelimitStorage::from_ref(state);
 
-            let (identifier, user) =
-                if let Ok(user) = parts.extract_with_state::<User, _>(state).await {
-                    (user.id.clone(), Some(user))
-                } else {
-                    (to_real_ip(parts).await, None)
-                };
+            let (identifier, user) = if let Ok(authentication) =
+                parts.extract_with_state::<Authentication, _>(state).await
+            {
+                let user = authentication.into_user();
+                (user.id.clone(), Some(user))
+            } else {
+                (to_real_ip(parts).await, None)
+            };
 
             let (bucket, resource) = storage.resolver.resolve_bucket(parts, user.as_ref()).await;
             let (limit, window) = storage

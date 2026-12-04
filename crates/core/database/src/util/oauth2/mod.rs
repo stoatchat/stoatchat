@@ -1,21 +1,23 @@
 use chrono::{TimeDelta, Utc};
-use jsonwebtoken::{decode, encode, errors::Error, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode, errors::Error};
 use redis_kiss::AsyncCommands;
 use revolt_models::v0;
 use revolt_result::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod scopes;
-pub use scopes::OAuth2Scoped;
+pub use scopes::ScopedUser;
 
-#[cfg(feature = "rocket")]
+#[cfg(feature = "rocket-impl")]
 pub mod rocket;
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "axum-impl")]
 pub mod axum;
 
 pub use jsonwebtoken::errors::{Error as JWTError, ErrorKind as JWTErrorKind};
 use ulid::Ulid;
+
+use crate::{Database, User};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TokenType {
@@ -34,7 +36,7 @@ impl TokenType {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub jti: String,
     pub sub: String,
@@ -61,8 +63,6 @@ pub fn encode_token(
     let now = Utc::now();
 
     let exp = now.checked_add_signed(token_type.lifetime()).unwrap();
-
-    println!("{now:?} {exp:}");
 
     let claims = Claims {
         jti: Ulid::new().to_string(),
@@ -91,6 +91,32 @@ pub fn decode_token(token_secret: &str, code: &str) -> Result<Claims, Error> {
     )?;
 
     Ok(data.claims)
+}
+
+/// Resolve an OAuth2 access token into its respective user.
+///
+/// This does not check scopes.
+pub async fn authenticate(db: &Database, token: &str) -> Result<(User, Claims)> {
+    let config = revolt_config::config().await;
+
+    let claims = decode_token(&config.api.security.token_secret, token).map_err(|err| {
+        if *err.kind() == JWTErrorKind::ExpiredSignature {
+            create_error!(ExpiredToken)
+        } else {
+            create_error!(NotAuthenticated)
+        }
+    })?;
+
+    if claims.r#type != TokenType::Access {
+        return Err(create_error!(NotAuthenticated));
+    }
+
+    let user = db
+        .fetch_user(&claims.sub)
+        .await
+        .map_err(|_| create_error!(NotAuthenticated))?;
+
+    Ok((user, claims))
 }
 
 pub async fn add_code_challange(token: &str, code_challenge: &str) -> Result<()> {

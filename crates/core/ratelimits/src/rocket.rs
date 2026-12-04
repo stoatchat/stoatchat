@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use log::info;
-use revolt_database::User;
+use revolt_database::Authentication;
 use rocket::fairing::{Fairing, Info, Kind};
 use rocket::http::uri::Origin;
 use rocket::http::{Method, Status};
@@ -33,7 +33,11 @@ impl<'r> FromRequest<'r> for Ratelimiter {
             .local_cache_async(async {
                 let storage = request.guard::<&State<RatelimitStorage>>().await.unwrap();
 
-                let user = request.guard::<User>().await.succeeded();
+                let user = request
+                    .guard::<Authentication>()
+                    .await
+                    .succeeded()
+                    .map(Authentication::into_user);
 
                 let identifier = if let Some(ref user) = user {
                     user.id.clone()
