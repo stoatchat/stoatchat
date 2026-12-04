@@ -214,4 +214,37 @@ impl SpecialtySitesGenerator {
         metadata.truncate();
         Ok(Embed::Website(metadata))
     }
+
+    pub async fn instagram(original_url: &str, path: &str, proxy_base: &str) -> Result<Embed> {
+        let proxy_base = proxy_base.trim_end_matches('/');
+        let path = path.trim_start_matches('/');
+        let proxy_url = format!("{proxy_base}/{path}");
+
+        let request = Request::new_from_str(&proxy_url).await?;
+        let text = request
+            .response
+            .text()
+            .await
+            .map_err(|_| create_error!(ProxyError))?;
+
+        let Some(mut metadata) =
+            crate::website_embed::create_website_embed(&proxy_url, &text).await
+        else {
+            return Ok(Embed::None);
+        };
+
+        let canonical_url = format!("https://www.instagram.com/{path}");
+        metadata.original_url = Some(original_url.to_owned());
+        metadata.site_name = Some("Instagram".to_string());
+        if metadata
+            .url
+            .as_deref()
+            .is_none_or(|u| u.starts_with(proxy_base))
+        {
+            metadata.url = Some(canonical_url);
+        }
+        metadata.truncate();
+
+        Ok(Embed::Website(metadata))
+    }
 }

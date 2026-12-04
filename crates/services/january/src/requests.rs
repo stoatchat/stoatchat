@@ -15,7 +15,7 @@ use revolt_files::{
     is_valid_image, video_size,
 };
 use revolt_models::v0::{Embed, Image, ImageSize, Video};
-use revolt_result::{Error, Result, ToRevoltError, create_error};
+use revolt_result::{Error, Result, create_error};
 use std::net::{IpAddr, SocketAddr};
 use std::{
     io::{Cursor, Write},
@@ -57,6 +57,12 @@ lazy_static! {
     /// Url for Gifbox
     pub static ref RE_URL_GIFBOX: Regex =
     Regex::new(r"^https?://(?:www\.)?gifbox\.me/view/[\w-]+").expect("valid regex");
+
+    /// Regex for matching Instagram post/reel/tv/share/stories URLs (and fixers)
+    pub static ref RE_URL_INSTAGRAM: Regex = Regex::new(
+        r"^https?://(?:(?:www|m)\.)?(?:(?:dd|kk|ee|uu|vx)?instagram)\.com/((?:[^/?#]+/)?(?:p|reels?|tv|share|stories)/[^?#]+(?:\?[^#]*)?)"
+    )
+    .expect("valid regex");
 
     /// Cache for proxy results
     static ref PROXY_CACHE: moka::future::Cache<String, Result<(String, Vec<u8>)>> = moka::future::Cache::builder()
@@ -369,6 +375,17 @@ impl Request {
             EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
 
             Ok(embed)
+        } else if let Some(match_) = RE_URL_INSTAGRAM.captures(&url)
+            && !config().await.january.instagram_embed_proxy.is_empty()
+        {
+            let proxy_base = config().await.january.instagram_embed_proxy.clone();
+            let path = &match_[1];
+            let embed =
+                specialty::SpecialtySitesGenerator::instagram(&url, path, &proxy_base).await?;
+
+            EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
+
+            Ok(embed)
         } else {
             let request = Request::new_from_str(&url).await?;
             let embed = match (request.mime.type_(), request.mime.subtype()) {
@@ -417,7 +434,6 @@ impl Request {
     /// Send a new request to a service
     pub async fn new(url: Url) -> Result<Request> {
         let mut url = url;
-        let url_host_str = url.host_str().ok_or(create_error!(ProxyError))?.to_string();
 
         let mut blocker = Request::url_is_blacklisted(&url).await?;
 
@@ -425,23 +441,31 @@ impl Request {
             return Err(create_error!(InvalidOperation));
         }
 
+        let instagram_proxy_host = Url::parse(&config().await.january.instagram_embed_proxy)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+
         let mut redirect_count = 0;
 
         loop {
+            let url_host_str = url.host_str().ok_or(create_error!(ProxyError))?;
+            let spoof_discord = RE_USER_AGENT_SPOOFING_AS_DISCORD.is_match(url_host_str)
+                || instagram_proxy_host.as_deref() == Some(url_host_str);
+
             let response = CLIENT
-            .get(url)
-            .header(
-                "User-Agent",
-                if RE_USER_AGENT_SPOOFING_AS_DISCORD.is_match(&url_host_str) {
-                    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
-                } else {
-                    "Mozilla/5.0 (compatible; January/2.0; +https://github.com/stoatchat/stoatchat)"
-                },
-            )
-            .header("Accept-Language", "en-US,en;q=0.5")
-            .send()
-            .await
-            .map_err(|_| create_error!(ProxyError))?;
+                .get(url.clone())
+                .header(
+                    "User-Agent",
+                    if spoof_discord {
+                        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+                    } else {
+                        "Mozilla/5.0 (compatible; January/2.0; +https://github.com/stoatchat/stoatchat)"
+                    },
+                )
+                .header("Accept-Language", "en-US,en;q=0.5")
+                .send()
+                .await
+                .map_err(|_| create_error!(ProxyError))?;
 
             if response.status().is_redirection() {
                 redirect_count += 1;
@@ -451,7 +475,11 @@ impl Request {
                 }
                 if let Some(location) = response.headers().get("location") {
                     let location = location.to_str().map_err(|_| create_error!(ProxyError))?;
-                    url = Url::from_str(location).to_internal_error()?;
+                    url = url.join(location).map_err(|_| create_error!(ProxyError))?;
+
+                    if !matches!(url.scheme(), "http" | "https") {
+                        return Err(create_error!(InvalidOperation));
+                    }
 
                     blocker = Request::url_is_blacklisted(&url).await?;
 

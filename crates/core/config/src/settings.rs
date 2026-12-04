@@ -337,6 +337,12 @@ impl Pushd {
 #[derive(Deserialize, Debug, Clone)]
 pub struct January {
     pub blocked_domains: Vec<String>,
+    #[serde(default = "default_instagram_embed_proxy")]
+    pub instagram_embed_proxy: String,
+}
+
+fn default_instagram_embed_proxy() -> String {
+    "https://eeinstagram.com".to_string()
 }
 
 #[derive(Deserialize, Debug, Clone)]
