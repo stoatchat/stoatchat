@@ -251,7 +251,7 @@ impl SpecialtySitesGenerator {
 
     pub async fn reddit(original_url: &str, path: &str) -> Result<Embed> {
         let json_url = format!(
-            "https://old.reddit.com/{}/.json?raw_json=1",
+            "https://old.reddit.com/{}/.json?raw_json=1&limit=0",
             path.trim_matches('/')
         );
 
@@ -262,13 +262,20 @@ impl SpecialtySitesGenerator {
             .await
             .map_err(|_| create_error!(ProxyError))?;
 
-        let listings: Vec<RedditListing> =
+        let listings: Vec<serde_json::Value> =
             serde_json::from_str(&body).map_err(|_| create_error!(ProxyError))?;
 
-        let post = listings
+        let first_listing: RedditListing = listings
             .into_iter()
             .next()
-            .and_then(|listing| listing.data.children.into_iter().next())
+            .ok_or_else(|| create_error!(ProxyError))
+            .and_then(|v| serde_json::from_value(v).map_err(|_| create_error!(ProxyError)))?;
+
+        let post = first_listing
+            .data
+            .children
+            .into_iter()
+            .next()
             .map(|child| child.data)
             .ok_or_else(|| create_error!(ProxyError))?;
 
