@@ -34,6 +34,10 @@ pub struct RedditPost {
     pub gallery_data: Option<RedditGalleryData>,
     pub media_metadata: Option<HashMap<String, RedditMediaMetadataItem>>,
     #[serde(default)]
+    pub over_18: bool,
+    #[serde(default)]
+    pub spoiler: bool,
+    #[serde(default)]
     pub crosspost_parent_list: Vec<RedditPost>,
 }
 

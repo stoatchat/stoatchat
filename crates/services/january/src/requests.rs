@@ -15,7 +15,7 @@ use revolt_files::{
     is_valid_image, video_size,
 };
 use revolt_models::v0::{Embed, Image, ImageSize, Video};
-use revolt_result::{Error, Result, create_error};
+use revolt_result::{Error, ErrorType, Result, create_error};
 use std::net::{IpAddr, SocketAddr};
 use std::{
     io::{Cursor, Write},
@@ -37,10 +37,15 @@ lazy_static! {
         .expect("reqwest Client");
 
     /// Spoof User Agent as Discord
-    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new(r"^(?:(?:old|new|www|sh|np|m)\.)?reddit\.com$|klipy\.com").expect("valid regex");
+    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new(
+        r"^(?:(?:old|new|www|sh|np|m)\.)?reddit\.com$|^(?:(?:www|m)\.)?(?:dd|kk|ee|uu|vx)instagram\.com$|klipy\.com"
+    )
+    .expect("valid regex");
 
     /// Regex for matching new Reddit URLs
-    static ref RE_URL_NEW_REDDIT: Regex = Regex::new(r"^https?://(?:(?:new|www|sh|np|m)\.)?reddit\.com").expect("valid regex");
+    static ref RE_URL_NEW_REDDIT: Regex =
+        Regex::new(r"^https?://(?:(?:new|www|sh|np|m)\.)?reddit\.com(?P<rest>/|\?|#|$)")
+            .expect("valid regex");
 
     /// Regex for matching Reddit post URLs
     static ref RE_URL_REDDIT_POST: Regex = Regex::new(
@@ -66,7 +71,7 @@ lazy_static! {
 
     /// Regex for matching Instagram post/reel/tv/share/stories URLs (and fixers)
     pub static ref RE_URL_INSTAGRAM: Regex = Regex::new(
-        r"^https?://(?:(?:www|m)\.)?(?:(?:dd|kk|ee|uu|vx)?instagram)\.com/((?:[^/?#]+/)?(?:p|reels?|tv|share|stories)/[^?#]+(?:\?[^#]*)?)"
+        r"^https?://(?:(?:www|m)\.)?(?:(?:dd|kk|ee|uu|vx)?instagram)\.com/((?:[^/?#]+/)?(?:p|reels?|tv|share|stories)/[^?#]+)"
     )
     .expect("valid regex");
 
@@ -166,8 +171,11 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
 /// Images larger than this are almost always beyond the decode limits anyway
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 
+/// Maximum size of a remote text/HTML/JSON response we are willing to download
+pub(crate) const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
+
 /// Read a response body into memory, failing if it is larger than `limit` bytes
-async fn read_body_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_body_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -343,9 +351,14 @@ impl Request {
 
         // Re-map certain links for better metadata generation
         if RE_URL_NEW_REDDIT.is_match(&url) {
+            let parsed = Url::parse(&url).map_err(|_| create_error!(ProxyError))?;
+            if Request::url_is_blacklisted(&parsed).await?.blocked {
+                return Err(create_error!(InvalidOperation));
+            }
+
             url = RE_URL_NEW_REDDIT
                 // Reddit has a bunch of clickbait-y marketing on the new URLs, so we use the old site instead
-                .replace(&url, "https://old.reddit.com")
+                .replace(&url, "https://old.reddit.com$rest")
                 .to_string();
         }
 
@@ -385,18 +398,25 @@ impl Request {
             Ok(embed)
         } else {
             if let Some(captures) = RE_URL_REDDIT_POST.captures(&url) {
-                if let Ok(embed) =
-                    specialty::SpecialtySitesGenerator::reddit(&original_url, &captures[1]).await
-                    && !matches!(embed, Embed::None)
-                {
-                    EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
-                    return Ok(embed);
+                match specialty::SpecialtySitesGenerator::reddit(&original_url, &captures[1]).await {
+                    Ok(embed) if !matches!(embed, Embed::None) => {
+                        EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
+                        return Ok(embed);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(?err, %original_url, "Reddit JSON embed failed, falling back to direct fetch");
+                    }
                 }
             }
 
             let direct_result = Request::fetch_direct_embed(&url).await;
             let embed = match direct_result {
                 Ok(embed) if !needs_instagram_fallback(&url, &embed) => embed,
+                Err(err @ Error {
+                    error_type: ErrorType::InvalidOperation,
+                    ..
+                }) => return Err(err),
                 direct_result => {
                     if let Some(fallback) = try_instagram_proxy_fallback(&url).await {
                         fallback
@@ -634,9 +654,7 @@ fn needs_instagram_fallback(url: &str, embed: &Embed) -> bool {
 
     match embed {
         Embed::None => true,
-        Embed::Website(meta) => {
-            meta.image.is_none() && meta.video.is_none() && meta.description.is_none()
-        }
+        Embed::Website(meta) => meta.image.is_none() && meta.video.is_none(),
         _ => false,
     }
 }
@@ -644,14 +662,28 @@ fn needs_instagram_fallback(url: &str, embed: &Embed) -> bool {
 /// Try generating an Instagram embed via the configured fallback proxy
 async fn try_instagram_proxy_fallback(url: &str) -> Option<Embed> {
     let captures = RE_URL_INSTAGRAM.captures(url)?;
-    let proxy_base = config().await.january.instagram_embed_proxy.clone();
+    let proxy_base = config().await.january.instagram_embed_proxy.trim().to_owned();
     if proxy_base.is_empty() {
+        return None;
+    }
+
+    // Avoid hitting the same proxy host twice if the user already linked a proxy URL
+    if let (Ok(parsed_url), Ok(parsed_proxy)) = (Url::parse(url), Url::parse(&proxy_base))
+        && let (Some(url_host), Some(proxy_host)) = (parsed_url.host_str(), parsed_proxy.host_str())
+        && url_host
+            .trim_start_matches("www.")
+            .eq_ignore_ascii_case(proxy_host.trim_start_matches("www."))
+    {
         return None;
     }
 
     let path = &captures[1];
     match specialty::SpecialtySitesGenerator::instagram(url, path, &proxy_base).await {
         Ok(embed) if !matches!(embed, Embed::None) => Some(embed),
-        _ => None,
+        Ok(_) => None,
+        Err(err) => {
+            tracing::debug!(?err, %url, "Instagram proxy fallback failed");
+            None
+        }
     }
 }

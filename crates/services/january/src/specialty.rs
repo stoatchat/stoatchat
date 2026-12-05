@@ -4,7 +4,7 @@ use crate::site_models::{fxtwitter::FxTwitterResult, youtube::YoutubeOEmbed};
 use revolt_models::v0::{Embed, Image, Special, Video, WebsiteMetadata};
 use revolt_result::{Result, create_error};
 
-use crate::requests::{RE_URL_YOUTUBE, Request};
+use crate::requests::{MAX_TEXT_BYTES, RE_URL_YOUTUBE, Request, read_body_limited};
 use crate::site_models::fxtwitter::{FxTwitterMediaElement, FxTwitterQuote};
 use crate::site_models::gifbox::GifboxOEmbed;
 use crate::site_models::reddit::{RedditListing, RedditPost};
@@ -222,11 +222,12 @@ impl SpecialtySitesGenerator {
         let proxy_url = format!("{proxy_base}/{path}");
 
         let request = Request::new_from_str(&proxy_url).await?;
-        let text = request
-            .response
-            .text()
-            .await
-            .map_err(|_| create_error!(ProxyError))?;
+        if request.mime.subtype() != mime::HTML {
+            return Ok(Embed::None);
+        }
+
+        let bytes = read_body_limited(request.response, MAX_TEXT_BYTES).await?;
+        let text = String::from_utf8_lossy(&bytes);
 
         let Some(mut metadata) =
             crate::website_embed::create_website_embed(&proxy_url, &text).await
@@ -234,14 +235,22 @@ impl SpecialtySitesGenerator {
             return Ok(Embed::None);
         };
 
+        let proxy_host = Url::parse(proxy_base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
         let canonical_url = format!("https://www.instagram.com/{path}");
         metadata.original_url = Some(original_url.to_owned());
         metadata.site_name = Some("Instagram".to_string());
-        if metadata
-            .url
-            .as_deref()
-            .is_none_or(|u| u.starts_with(proxy_base))
-        {
+        if metadata.url.as_deref().is_none_or(|u| {
+            Url::parse(u)
+                .ok()
+                .and_then(|parsed| {
+                    let host = parsed.host_str()?.trim_start_matches("www.");
+                    let proxy = proxy_host.as_deref()?.trim_start_matches("www.");
+                    Some(host.eq_ignore_ascii_case(proxy))
+                })
+                .unwrap_or(true)
+        }) {
             metadata.url = Some(canonical_url);
         }
         metadata.truncate();
@@ -255,15 +264,11 @@ impl SpecialtySitesGenerator {
             path.trim_matches('/')
         );
 
-        let body = Request::new_from_str(&json_url)
-            .await?
-            .response
-            .text()
-            .await
-            .map_err(|_| create_error!(ProxyError))?;
+        let response = Request::new_from_str(&json_url).await?.response;
+        let body = read_body_limited(response, MAX_TEXT_BYTES).await?;
 
         let listings: Vec<serde_json::Value> =
-            serde_json::from_str(&body).map_err(|_| create_error!(ProxyError))?;
+            serde_json::from_slice(&body).map_err(|_| create_error!(ProxyError))?;
 
         let first_listing: RedditListing = listings
             .into_iter()
@@ -279,9 +284,20 @@ impl SpecialtySitesGenerator {
             .map(|child| child.data)
             .ok_or_else(|| create_error!(ProxyError))?;
 
-        let (image, video) = extract_reddit_media(&post)
-            .or_else(|| post.crosspost_parent_list.first().and_then(extract_reddit_media))
-            .unwrap_or((None, None));
+        let hide_media = post.over_18
+            || post.spoiler
+            || post
+                .crosspost_parent_list
+                .first()
+                .is_some_and(|parent| parent.over_18 || parent.spoiler);
+
+        let (image, video) = if hide_media {
+            (None, None)
+        } else {
+            extract_reddit_media(&post)
+                .or_else(|| post.crosspost_parent_list.first().and_then(extract_reddit_media))
+                .unwrap_or((None, None))
+        };
 
         let mut stats = Vec::new();
         if let Some(score) = post.score {
@@ -348,6 +364,10 @@ impl SpecialtySitesGenerator {
     }
 }
 
+fn is_https_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
 fn extract_reddit_media(post: &RedditPost) -> Option<(Option<Image>, Option<Video>)> {
     if let Some(video) = post
         .secure_media
@@ -355,39 +375,48 @@ fn extract_reddit_media(post: &RedditPost) -> Option<(Option<Image>, Option<Vide
         .or(post.media.as_ref())
         .and_then(|m| m.reddit_video.as_ref())
         && let Some(url) = video.fallback_url.as_ref()
+        && is_https_url(url)
+        && let (Some(width), Some(height)) = (video.width, video.height)
+        && width > 0
+        && height > 0
     {
         return Some((
             None,
             Some(Video {
                 url: url.clone(),
-                width: video.width.unwrap_or(0),
-                height: video.height.unwrap_or(0),
+                width,
+                height,
             }),
         ));
     }
 
     if let Some(gallery) = post.gallery_data.as_ref()
         && let Some(metadata) = post.media_metadata.as_ref()
-        && let Some(first) = gallery.items.first()
-        && let Some(source) = metadata.get(&first.media_id).and_then(|m| m.s.as_ref())
     {
-        let (url, animated) = if let Some(gif) = source.gif.as_ref() {
-            (Some(gif), true)
-        } else {
-            (source.u.as_ref(), false)
-        };
+        let image = gallery.items.iter().find_map(|item| {
+            let source = metadata.get(&item.media_id)?.s.as_ref()?;
+            let (url, animated) = if let Some(gif) = source.gif.as_ref() {
+                (gif, true)
+            } else {
+                (source.u.as_ref()?, false)
+            };
 
-        if let Some(url) = url {
-            return Some((
-                Some(Image {
-                    url: url.clone(),
-                    width: source.x.unwrap_or(0),
-                    height: source.y.unwrap_or(0),
-                    size: revolt_models::v0::ImageSize::Large,
-                    animated,
-                }),
-                None,
-            ));
+            let (width, height) = (source.x?, source.y?);
+            if !is_https_url(url) || width == 0 || height == 0 {
+                return None;
+            }
+
+            Some(Image {
+                url: url.clone(),
+                width,
+                height,
+                size: revolt_models::v0::ImageSize::Large,
+                animated,
+            })
+        });
+
+        if let Some(image) = image {
+            return Some((Some(image), None));
         }
     }
 
@@ -396,6 +425,9 @@ fn extract_reddit_media(post: &RedditPost) -> Option<(Option<Image>, Option<Vide
         .as_ref()
         .and_then(|p| p.images.first())
         .and_then(|img| img.source.as_ref())
+        && is_https_url(&source.url)
+        && source.width > 0
+        && source.height > 0
     {
         return Some((
             Some(Image {
