@@ -15,7 +15,7 @@ use revolt_files::{
     is_valid_image, video_size,
 };
 use revolt_models::v0::{Embed, Image, ImageSize, Video};
-use revolt_result::{Error, Result, ToRevoltError, create_error};
+use revolt_result::{Error, ErrorType, Result, create_error};
 use std::net::{IpAddr, SocketAddr};
 use std::{
     io::{Cursor, Write},
@@ -37,10 +37,21 @@ lazy_static! {
         .expect("reqwest Client");
 
     /// Spoof User Agent as Discord
-    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new("^(?:(?:old\\.|new\\.|www\\.)reddit)\\.com|klipy\\.com").expect("valid regex");
+    static ref RE_USER_AGENT_SPOOFING_AS_DISCORD: Regex = Regex::new(
+        r"^(?:(?:old|new|www|sh|np|m)\.)?reddit\.com$|^(?:(?:www|m)\.)?(?:dd|kk|ee|uu|vx)instagram\.com$|klipy\.com"
+    )
+    .expect("valid regex");
 
     /// Regex for matching new Reddit URLs
-    static ref RE_URL_NEW_REDDIT: Regex = Regex::new("^(?:(?:new\\.|www\\.)?reddit).com").expect("valid regex");
+    static ref RE_URL_NEW_REDDIT: Regex =
+        Regex::new(r"^https?://(?:(?:new|www|sh|np|m)\.)?reddit\.com(?P<rest>/|\?|#|$)")
+            .expect("valid regex");
+
+    /// Regex for matching Reddit post URLs
+    static ref RE_URL_REDDIT_POST: Regex = Regex::new(
+        r"^https?://(?:(?:old|new|www|sh|np|m)\.)?reddit\.com(/(?:r|u|user)/[^/?#]+/comments/[^/?#]+(?:/[^?#]*)?)"
+    )
+    .expect("valid regex");
 
     /// Regex for matching twitter URLs (and fixers)
     static ref RE_URL_TWITTER: Regex = Regex::new("^(?:(?:https?:)?//)?(?:(?:www|mobile)\\.)?(?:(?:vx|fx)?twitter|(?:fixv|fixup|girlcock|stupidpenis|hotyurise)?x)\\.com/(?:[^/?#]+/){1,2}status/(\\d+)(?:/[^?#]*)?(?:\\?(?:[^#]*?&)?lang=([A-Za-z\\-]{2,10})(?:[&#]|$))?").expect("valid regex");
@@ -57,6 +68,12 @@ lazy_static! {
     /// Url for Gifbox
     pub static ref RE_URL_GIFBOX: Regex =
     Regex::new(r"^https?://(?:www\.)?gifbox\.me/view/[\w-]+").expect("valid regex");
+
+    /// Regex for matching Instagram post/reel/tv/share/stories URLs (and fixers)
+    pub static ref RE_URL_INSTAGRAM: Regex = Regex::new(
+        r"^https?://(?:(?:www|m)\.)?(?:(?:dd|kk|ee|uu|vx)?instagram)\.com/((?:[^/?#]+/)?(?:p|reels?|tv|share|stories)/[^?#]+)"
+    )
+    .expect("valid regex");
 
     /// Cache for proxy results
     static ref PROXY_CACHE: moka::future::Cache<String, Result<(String, Vec<u8>)>> = moka::future::Cache::builder()
@@ -154,8 +171,11 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
 /// Images larger than this are almost always beyond the decode limits anyway
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 
+/// Maximum size of a remote text/HTML/JSON response we are willing to download
+pub(crate) const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
+
 /// Read a response body into memory, failing if it is larger than `limit` bytes
-async fn read_body_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_body_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -327,14 +347,6 @@ impl Request {
 
     /// Generate embed for a given URL
     pub async fn generate_embed(mut url: String) -> Result<Embed> {
-        // Re-map certain links for better metadata generation
-        if RE_URL_NEW_REDDIT.is_match(&url) {
-            url = RE_URL_NEW_REDDIT
-                // Reddit has a bunch of clickbait-y marketing on the new URLs, so we use the old site instead
-                .replace(&url, "https://old.reddit.com")
-                .to_string();
-        }
-
         // Re-map Youtube Shorts to regular Youtube links
         if let Some(captures) = RE_URL_YOUTUBE_SHORTS.captures(&url) {
             if let Some(video_id) = captures.get(1) {
@@ -370,43 +382,60 @@ impl Request {
 
             Ok(embed)
         } else {
-            let request = Request::new_from_str(&url).await?;
-            let embed = match (request.mime.type_(), request.mime.subtype()) {
-                (_, mime::HTML) => {
-                    let content_type = request
-                        .response
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<Mime>().ok());
-
-                    let encoding_name = content_type
-                        .as_ref()
-                        .and_then(|mime| mime.get_param("charset").map(|charset| charset.as_str()))
-                        .unwrap_or("utf-8");
-
-                    let encoding =
-                        Encoding::for_label(encoding_name.as_bytes()).unwrap_or(&UTF_8_INIT);
-
-                    let bytes = report_internal_error!(request.response.bytes().await)?;
-                    let (text, _, _) = encoding.decode(&bytes);
-
-                    crate::website_embed::create_website_embed(&url, &text)
-                        .await
-                        .map(Embed::Website)
-                        .unwrap_or_default()
+            let is_new_reddit = RE_URL_NEW_REDDIT.is_match(&url);
+            if is_new_reddit {
+                let parsed = Url::parse(&url).map_err(|_| create_error!(ProxyError))?;
+                if Request::url_is_blacklisted(&parsed).await?.blocked {
+                    return Err(create_error!(InvalidOperation));
                 }
-                (mime::IMAGE, _) => {
-                    Request::fetch_image_metadata(&url, Some(request), ImageSize::Large)
-                        .await
-                        .map(|res| res.map(Embed::Image).unwrap_or_default())
-                        .unwrap_or_default()
+            }
+
+            if let Some(captures) = RE_URL_REDDIT_POST.captures(&url) {
+                match specialty::SpecialtySitesGenerator::reddit(&url, &captures[1]).await {
+                    Ok(embed) if !matches!(embed, Embed::None) => {
+                        EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
+                        return Ok(embed);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(?err, %url, "Reddit JSON embed failed, falling back to direct fetch");
+                    }
                 }
-                (mime::VIDEO, _) => Request::fetch_video_metadata(&url, Some(request))
-                    .await
-                    .map(|res| res.map(Embed::Video).unwrap_or_default())
-                    .unwrap_or_default(),
-                _ => Embed::None,
+            }
+
+            if is_new_reddit {
+                let old_reddit_url = RE_URL_NEW_REDDIT
+                    .replace(&url, "https://old.reddit.com$rest")
+                    .to_string();
+
+                match Request::fetch_old_reddit_embed(&url, &old_reddit_url).await {
+                    Ok(embed) if !matches!(embed, Embed::None) => {
+                        EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
+                        return Ok(embed);
+                    }
+                    Ok(_) => {
+                        tracing::debug!(%url, "old.reddit.com returned empty embed, falling back to original URL");
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, %url, "old.reddit.com embed failed, falling back to original URL");
+                    }
+                }
+            }
+
+            let direct_result = Request::fetch_direct_embed(&url).await;
+            let embed = match direct_result {
+                Ok(embed) if !needs_instagram_fallback(&url, &embed) => embed,
+                Err(err @ Error {
+                    error_type: ErrorType::InvalidOperation,
+                    ..
+                }) => return Err(err),
+                direct_result => {
+                    if let Some(fallback) = try_instagram_proxy_fallback(&url).await {
+                        fallback
+                    } else {
+                        direct_result?
+                    }
+                }
             };
 
             EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;
@@ -414,10 +443,70 @@ impl Request {
         }
     }
 
+    /// Fetch and parse an embed directly from a URL
+    async fn fetch_direct_embed(url: &str) -> Result<Embed> {
+        let request = Request::new_from_str(url).await?;
+        Request::parse_direct_embed(url, request).await
+    }
+
+    /// Fetch an embed from old.reddit.com, rejecting login-wall redirects and restoring the original URL
+    async fn fetch_old_reddit_embed(original_url: &str, old_reddit_url: &str) -> Result<Embed> {
+        let request = Request::new_from_str(old_reddit_url).await?;
+        if is_reddit_login_redirect(old_reddit_url, request.response.url()) {
+            return Err(create_error!(ProxyError));
+        }
+
+        let mut embed = Request::parse_direct_embed(old_reddit_url, request).await?;
+        restore_reddit_embed_urls(&mut embed, original_url);
+        Ok(embed)
+    }
+
+    /// Parse an embed from an already-completed HTTP request
+    async fn parse_direct_embed(url: &str, request: Request) -> Result<Embed> {
+        let embed = match (request.mime.type_(), request.mime.subtype()) {
+            (_, mime::HTML) => {
+                let content_type = request
+                    .response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<Mime>().ok());
+
+                let encoding_name = content_type
+                    .as_ref()
+                    .and_then(|mime| mime.get_param("charset").map(|charset| charset.as_str()))
+                    .unwrap_or("utf-8");
+
+                let encoding =
+                    Encoding::for_label(encoding_name.as_bytes()).unwrap_or(&UTF_8_INIT);
+
+                let bytes = report_internal_error!(request.response.bytes().await)?;
+                let (text, _, _) = encoding.decode(&bytes);
+
+                crate::website_embed::create_website_embed(url, &text)
+                    .await
+                    .map(Embed::Website)
+                    .unwrap_or_default()
+            }
+            (mime::IMAGE, _) => {
+                Request::fetch_image_metadata(url, Some(request), ImageSize::Large)
+                    .await
+                    .map(|res| res.map(Embed::Image).unwrap_or_default())
+                    .unwrap_or_default()
+            }
+            (mime::VIDEO, _) => Request::fetch_video_metadata(url, Some(request))
+                .await
+                .map(|res| res.map(Embed::Video).unwrap_or_default())
+                .unwrap_or_default(),
+            _ => Embed::None,
+        };
+
+        Ok(embed)
+    }
+
     /// Send a new request to a service
     pub async fn new(url: Url) -> Result<Request> {
         let mut url = url;
-        let url_host_str = url.host_str().ok_or(create_error!(ProxyError))?.to_string();
 
         let mut blocker = Request::url_is_blacklisted(&url).await?;
 
@@ -425,23 +514,38 @@ impl Request {
             return Err(create_error!(InvalidOperation));
         }
 
+        let instagram_proxy_hosts: Vec<String> = config()
+            .await
+            .january
+            .instagram_embed_proxies
+            .iter()
+            .filter_map(|proxy| Url::parse(proxy.trim()).ok())
+            .filter_map(|u| u.host_str().map(str::to_owned))
+            .collect();
+
         let mut redirect_count = 0;
 
         loop {
+            let url_host_str = url.host_str().ok_or(create_error!(ProxyError))?;
+            let spoof_discord = RE_USER_AGENT_SPOOFING_AS_DISCORD.is_match(url_host_str)
+                || instagram_proxy_hosts
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(url_host_str));
+
             let response = CLIENT
-            .get(url)
-            .header(
-                "User-Agent",
-                if RE_USER_AGENT_SPOOFING_AS_DISCORD.is_match(&url_host_str) {
-                    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
-                } else {
-                    "Mozilla/5.0 (compatible; January/2.0; +https://github.com/stoatchat/stoatchat)"
-                },
-            )
-            .header("Accept-Language", "en-US,en;q=0.5")
-            .send()
-            .await
-            .map_err(|_| create_error!(ProxyError))?;
+                .get(url.clone())
+                .header(
+                    "User-Agent",
+                    if spoof_discord {
+                        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+                    } else {
+                        "Mozilla/5.0 (compatible; January/2.0; +https://github.com/stoatchat/stoatchat)"
+                    },
+                )
+                .header("Accept-Language", "en-US,en;q=0.5")
+                .send()
+                .await
+                .map_err(|_| create_error!(ProxyError))?;
 
             if response.status().is_redirection() {
                 redirect_count += 1;
@@ -451,7 +555,11 @@ impl Request {
                 }
                 if let Some(location) = response.headers().get("location") {
                     let location = location.to_str().map_err(|_| create_error!(ProxyError))?;
-                    url = Url::from_str(location).to_internal_error()?;
+                    url = url.join(location).map_err(|_| create_error!(ProxyError))?;
+
+                    if !matches!(url.scheme(), "http" | "https") {
+                        return Err(create_error!(InvalidOperation));
+                    }
 
                     blocker = Request::url_is_blacklisted(&url).await?;
 
@@ -571,5 +679,224 @@ impl Request {
             ip: resolved_address.unwrap(),
             blocked: false,
         })
+    }
+}
+
+/// Whether an embed contains usable image or video media
+fn has_embed_media(embed: &Embed) -> bool {
+    matches!(
+        embed,
+        Embed::Website(meta) if meta.image.is_some() || meta.video.is_some()
+    )
+}
+
+/// Whether a direct Instagram embed result is empty/unusable and should fall back to a proxy
+fn needs_instagram_fallback(url: &str, embed: &Embed) -> bool {
+    if !RE_URL_INSTAGRAM.is_match(url) {
+        return false;
+    }
+
+    match embed {
+        Embed::None => true,
+        Embed::Website(_) => !has_embed_media(embed),
+        _ => false,
+    }
+}
+
+/// Try generating an Instagram embed via the configured fallback proxies in order
+async fn try_instagram_proxy_fallback(url: &str) -> Option<Embed> {
+    let captures = RE_URL_INSTAGRAM.captures(url)?;
+    let proxies = config().await.january.instagram_embed_proxies.clone();
+    if proxies.is_empty() {
+        return None;
+    }
+
+    let parsed_url = Url::parse(url).ok();
+    let path = &captures[1];
+    let mut best_fallback: Option<Embed> = None;
+
+    for proxy_base in proxies {
+        let proxy_base = proxy_base.trim();
+        if proxy_base.is_empty() {
+            continue;
+        }
+
+        // Avoid hitting the same proxy host twice if the user already linked a proxy URL
+        if let (Some(parsed_url), Ok(parsed_proxy)) = (&parsed_url, Url::parse(proxy_base))
+            && let (Some(url_host), Some(proxy_host)) =
+                (parsed_url.host_str(), parsed_proxy.host_str())
+            && url_host
+                .trim_start_matches("www.")
+                .eq_ignore_ascii_case(proxy_host.trim_start_matches("www."))
+        {
+            continue;
+        }
+
+        match specialty::SpecialtySitesGenerator::instagram(url, path, proxy_base).await {
+            Ok(embed) if has_embed_media(&embed) => return Some(embed),
+            Ok(embed) if !matches!(embed, Embed::None) => {
+                tracing::debug!(
+                    %url,
+                    %proxy_base,
+                    "Instagram proxy returned embed without media, trying next proxy"
+                );
+                if best_fallback.is_none() {
+                    best_fallback = Some(embed);
+                }
+            }
+            Ok(_) => {
+                tracing::debug!(%url, %proxy_base, "Instagram proxy returned empty embed");
+            }
+            Err(err) => {
+                tracing::debug!(?err, %url, %proxy_base, "Instagram proxy fallback failed");
+            }
+        }
+    }
+
+    best_fallback
+}
+
+fn is_login_path(path: &str) -> bool {
+    let normalized = path.trim_end_matches('/');
+    normalized.eq_ignore_ascii_case("/login") || normalized.eq_ignore_ascii_case("/register")
+}
+
+/// Whether fetching a Reddit URL redirected to a login/registration wall
+fn is_reddit_login_redirect(requested_url: &str, final_url: &Url) -> bool {
+    let requested_is_login = Url::parse(requested_url)
+        .ok()
+        .is_some_and(|u| is_login_path(u.path()));
+    !requested_is_login && is_login_path(final_url.path())
+}
+
+/// Restore user-facing URLs on an embed fetched via old.reddit.com so clicking it doesn't hit the login wall
+fn restore_reddit_embed_urls(embed: &mut Embed, original_url: &str) {
+    if let Embed::Website(meta) = embed {
+        meta.original_url = Some(original_url.to_owned());
+        if meta.url.as_deref().is_none_or(|u| {
+            Url::parse(u)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .host_str()
+                        .map(|h| h.eq_ignore_ascii_case("old.reddit.com"))
+                })
+                .unwrap_or(true)
+        }) {
+            meta.url = Some(original_url.to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revolt_models::v0::WebsiteMetadata;
+
+    fn empty_website_metadata() -> WebsiteMetadata {
+        WebsiteMetadata {
+            url: None,
+            original_url: None,
+            special: None,
+            title: None,
+            description: None,
+            image: None,
+            video: None,
+            site_name: None,
+            icon_url: None,
+            colour: None,
+        }
+    }
+
+    #[test]
+    fn detects_reddit_login_redirect() {
+        let login_url = Url::parse("https://old.reddit.com/login/?reason=lor2&dest=foo").unwrap();
+        assert!(is_reddit_login_redirect(
+            "https://old.reddit.com/r/rust/",
+            &login_url
+        ));
+
+        let post_url = Url::parse("https://old.reddit.com/r/rust/comments/abc/title/").unwrap();
+        assert!(!is_reddit_login_redirect(
+            "https://old.reddit.com/r/rust/comments/abc/",
+            &post_url
+        ));
+
+        assert!(!is_reddit_login_redirect(
+            "https://old.reddit.com/login/",
+            &login_url
+        ));
+    }
+
+    #[test]
+    fn restores_old_reddit_embed_urls_to_original() {
+        let mut embed = Embed::Website(WebsiteMetadata {
+            url: Some("https://old.reddit.com/r/rust/".to_string()),
+            original_url: Some("https://old.reddit.com/r/rust/".to_string()),
+            ..empty_website_metadata()
+        });
+
+        restore_reddit_embed_urls(&mut embed, "https://www.reddit.com/r/rust/");
+
+        match embed {
+            Embed::Website(meta) => {
+                assert_eq!(meta.url.as_deref(), Some("https://www.reddit.com/r/rust/"));
+                assert_eq!(
+                    meta.original_url.as_deref(),
+                    Some("https://www.reddit.com/r/rust/")
+                );
+            }
+            _ => panic!("expected website embed"),
+        }
+    }
+
+    #[test]
+    fn preserves_canonical_www_reddit_url_when_restoring() {
+        let mut embed = Embed::Website(WebsiteMetadata {
+            url: Some("https://www.reddit.com/r/rust/comments/abc/slug/".to_string()),
+            original_url: Some("https://old.reddit.com/r/rust/comments/abc/".to_string()),
+            ..empty_website_metadata()
+        });
+
+        restore_reddit_embed_urls(&mut embed, "https://reddit.com/r/rust/comments/abc/");
+
+        match embed {
+            Embed::Website(meta) => {
+                assert_eq!(
+                    meta.url.as_deref(),
+                    Some("https://www.reddit.com/r/rust/comments/abc/slug/")
+                );
+                assert_eq!(
+                    meta.original_url.as_deref(),
+                    Some("https://reddit.com/r/rust/comments/abc/")
+                );
+            }
+            _ => panic!("expected website embed"),
+        }
+    }
+
+    #[test]
+    fn checks_embed_media_for_instagram_fallback() {
+        let url = "https://www.instagram.com/p/BsOGulcndj-/";
+        let no_media = Embed::Website(WebsiteMetadata {
+            title: Some("Instagram".to_string()),
+            ..empty_website_metadata()
+        });
+        let with_image = Embed::Website(WebsiteMetadata {
+            image: Some(Image {
+                url: "https://example.com/a.jpg".to_string(),
+                width: 100,
+                height: 100,
+                size: ImageSize::Large,
+                animated: false,
+            }),
+            ..empty_website_metadata()
+        });
+
+        assert!(needs_instagram_fallback(url, &Embed::None));
+        assert!(needs_instagram_fallback(url, &no_media));
+        assert!(!needs_instagram_fallback(url, &with_image));
+        assert!(!has_embed_media(&no_media));
+        assert!(has_embed_media(&with_image));
     }
 }

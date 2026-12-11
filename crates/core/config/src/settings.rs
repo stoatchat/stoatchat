@@ -337,6 +337,15 @@ impl Pushd {
 #[derive(Deserialize, Debug, Clone)]
 pub struct January {
     pub blocked_domains: Vec<String>,
+    #[serde(default = "default_instagram_embed_proxies")]
+    pub instagram_embed_proxies: Vec<String>,
+}
+
+fn default_instagram_embed_proxies() -> Vec<String> {
+    vec![
+        "https://eeinstagram.com".to_string(),
+        "https://uuinstagram.com".to_string(),
+    ]
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -611,5 +620,57 @@ mod tests {
                 .get("servers/<server>/mod"),
             Some(&(60, 10))
         );
+    }
+
+    #[test]
+    fn parses_january_instagram_embed_proxies() {
+        use config::{Config, File, FileFormat};
+
+        let defaulted: super::January = Config::builder()
+            .add_source(File::from_str(
+                r#"
+                blocked_domains = []
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            defaulted.instagram_embed_proxies,
+            vec!["https://eeinstagram.com", "https://uuinstagram.com"]
+        );
+
+        let custom: super::January = Config::builder()
+            .add_source(File::from_str(
+                r#"
+                blocked_domains = []
+                instagram_embed_proxies = ["https://proxy1.example", "https://proxy2.example"]
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            custom.instagram_embed_proxies,
+            vec!["https://proxy1.example", "https://proxy2.example"]
+        );
+
+        let disabled: super::January = Config::builder()
+            .add_source(File::from_str(
+                r#"
+                blocked_domains = []
+                instagram_embed_proxies = []
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert!(disabled.instagram_embed_proxies.is_empty());
     }
 }
