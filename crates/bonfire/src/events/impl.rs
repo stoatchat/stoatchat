@@ -476,8 +476,16 @@ impl State {
         match event {
             EventV1::ChannelCreate(channel) => {
                 let id = channel.id().to_string();
-                self.insert_subscription(id.clone()).await;
-                self.cache.channels.insert(id, channel.clone().into());
+                if self
+                    .cache
+                    .can_view_channel(db, &channel.clone().into())
+                    .await
+                {
+                    self.insert_subscription(id.clone()).await;
+                    self.cache.channels.insert(id, channel.clone().into());
+                } else {
+                    return false;
+                }
             }
             EventV1::ChannelUpdate {
                 id, data, clear, ..
