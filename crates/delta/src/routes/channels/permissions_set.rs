@@ -1,7 +1,7 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
     voice::{sync_voice_permissions, VoiceClient},
-    AuditLogEntryAction, Database, User,
+    AuditLogEntryAction, Channel, Database, User,
 };
 use revolt_models::v0;
 use revolt_permissions::{ChannelPermission, Override, OverrideField, PermissionQuery, calculate_channel_permissions};
@@ -43,7 +43,13 @@ pub async fn set_role_permissions(
                 return Err(create_error!(NotElevated));
             }
 
-            let current_value: Override = role.permissions.into();
+            let current_value: Option<Override> = match &channel {
+                Channel::TextChannel {
+                    role_permissions, ..
+                } => role_permissions.get(&role_id).map(|&field| field.into()),
+                _ => None,
+            };
+
             permissions
                 .throw_permission_override(current_value, &data.permissions)
                 .await?;
@@ -73,5 +79,112 @@ pub async fn set_role_permissions(
         }
     } else {
         Err(create_error!(InvalidOperation))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::test::TestHarness;
+    use revolt_database::{Member, PartialMember, PartialRole};
+    use revolt_models::v0;
+    use revolt_result::{Error, ErrorType};
+    use rocket::http::{Header, Status};
+
+    #[rocket::async_test]
+    async fn cannot_lift_channel_deny_for_permission_missing_in_channel() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, session, moderator) = harness.new_user().await;
+
+        let (server, _) = harness.new_server(&owner).await;
+        let mut channel = harness.new_channel(&server).await;
+
+        let (mut member, _) = Member::create(&harness.db, &server, &moderator, None)
+            .await
+            .expect("Failed to add moderator member");
+
+        let manage_role = harness
+            .new_role(
+                &server,
+                0,
+                Some(OverrideField {
+                    a: ChannelPermission::ManagePermissions as i64,
+                    d: 0,
+                }),
+            )
+            .await;
+
+        // "Helpers" has ManageMessages server-wide...
+        let mut helpers = harness
+            .new_role(
+                &server,
+                1,
+                Some(OverrideField {
+                    a: ChannelPermission::ManageMessages as i64,
+                    d: 0,
+                }),
+            )
+            .await;
+        helpers
+            .update(
+                &harness.db,
+                &server.id,
+                PartialRole {
+                    rank: Some(1),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to re-rank helpers role");
+
+        // ...but the owner denies it in this channel.
+        channel
+            .set_role_permission(
+                &harness.db,
+                &helpers.id,
+                OverrideField {
+                    a: 0,
+                    d: ChannelPermission::ManageMessages as i64,
+                },
+            )
+            .await
+            .expect("Failed to set channel deny");
+
+        member
+            .update(
+                &harness.db,
+                PartialMember {
+                    roles: Some(vec![manage_role.id, helpers.id.clone()]),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to assign roles");
+
+        let res = harness
+            .client
+            .put(format!(
+                "/channels/{}/permissions/{}",
+                channel.id(),
+                helpers.id
+            ))
+            .header(Header::new("x-session-token", session.token))
+            .json(&v0::DataSetRolePermissions {
+                permissions: Override {
+                    allow: ChannelPermission::ManageMessages as u64,
+                    deny: 0,
+                },
+            })
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::Forbidden);
+        assert!(matches!(
+            res.into_json::<Error>().await.unwrap().error_type,
+            ErrorType::CannotGiveMissingPermissions
+        ));
     }
 }
