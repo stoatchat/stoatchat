@@ -1,9 +1,13 @@
-use std::{any::Any, collections::HashMap, fmt::Debug, future::Future, hash::Hash, sync::Arc};
-
-use tokio::sync::{
-    watch::{channel as watch_channel, Receiver},
-    RwLock,
+use std::{
+    any::Any,
+    collections::HashMap,
+    fmt::Debug,
+    future::Future,
+    hash::Hash,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+
+use tokio::sync::watch::{Receiver, channel as watch_channel};
 
 #[cfg(feature = "cache")]
 use lru::LruCache;
@@ -11,7 +15,32 @@ use lru::LruCache;
 #[cfg(feature = "queue")]
 use indexmap::IndexMap;
 
+#[cfg(feature = "queue")]
+use tokio::sync::Notify;
+
 use crate::{CoalescionServiceConfig, Error};
+
+type ValueReceiver = Receiver<Option<Result<Arc<dyn Any + Send + Sync>, Error>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnDrop<F> {
+    fn new(f: F) -> Self {
+        Self(Some(f))
+    }
+}
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 #[allow(clippy::type_complexity)]
@@ -20,9 +49,11 @@ use crate::{CoalescionServiceConfig, Error};
 /// See module description for example usage.
 pub struct CoalescionService<Id: Hash + Clone + Eq> {
     config: Arc<CoalescionServiceConfig>,
-    watchers: Arc<RwLock<HashMap<Id, Receiver<Option<Result<Arc<dyn Any + Send + Sync>, Error>>>>>>,
+    watchers: Arc<Mutex<HashMap<Id, ValueReceiver>>>,
     #[cfg(feature = "queue")]
-    queue: Arc<RwLock<IndexMap<Id, Receiver<Option<Result<Arc<dyn Any + Send + Sync>, Error>>>>>>,
+    queue: Arc<Mutex<IndexMap<Id, ValueReceiver>>>,
+    #[cfg(feature = "queue")]
+    queue_changed: Arc<Notify>,
     #[cfg(feature = "cache")]
     cache: Option<Arc<tokio::sync::Mutex<LruCache<Id, Arc<dyn Any + Send + Sync>>>>>,
 }
@@ -35,9 +66,11 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
     pub fn from_config(config: CoalescionServiceConfig) -> Self {
         Self {
             config: Arc::new(config),
-            watchers: Arc::new(RwLock::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "queue")]
-            queue: Arc::new(RwLock::new(IndexMap::new())),
+            queue: Arc::new(Mutex::new(IndexMap::new())),
+            #[cfg(feature = "queue")]
+            queue_changed: Arc::new(Notify::new()),
             #[cfg(feature = "cache")]
             cache: None,
         }
@@ -49,14 +82,14 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
         cache: LruCache<Id, Arc<dyn Any + Send + Sync>>,
     ) -> Self {
         Self {
-            cache: Some(Arc::new(Mutex::new(cache))),
+            cache: Some(Arc::new(tokio::sync::Mutex::new(cache))),
             ..Self::from_config(config)
         }
     }
 
     async fn wait_for<Value: Any + Send + Sync>(
         &self,
-        mut receiver: Receiver<Option<Result<Arc<dyn Any + Send + Sync>, Error>>>,
+        mut receiver: ValueReceiver,
     ) -> Result<Arc<Value>, Error> {
         receiver
             .wait_for(|v| v.is_some())
@@ -77,7 +110,18 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
     ) -> Result<Arc<Value>, Error> {
         let (send, recv) = watch_channel(None);
 
-        self.watchers.write().await.insert(id.clone(), recv);
+        lock(&self.watchers).insert(id.clone(), recv.clone());
+
+        let _guard = OnDrop::new(|| {
+            let mut watchers = lock(&self.watchers);
+
+            if watchers.get(&id).is_some_and(|r| r.same_channel(&recv)) {
+                watchers.remove(&id);
+
+                #[cfg(feature = "queue")]
+                self.queue_changed.notify_waiters();
+            }
+        });
 
         let value = Ok(Arc::new(func().await));
 
@@ -91,8 +135,6 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
                 cache.lock().await.push(id.clone(), value.clone());
             }
         };
-
-        self.watchers.write().await.remove(&id);
 
         value
     }
@@ -116,10 +158,9 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
         };
 
         let (receiver, length) = {
-            let watchers = self.watchers.read().await;
-            let length = watchers.len();
+            let watchers = lock(&self.watchers);
 
-            (watchers.get(&id).cloned(), length)
+            (watchers.get(&id).cloned(), watchers.len())
         };
 
         if let Some(receiver) = receiver {
@@ -130,7 +171,7 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
                     #[cfg(feature = "queue")]
                     if self.config.queue_requests {
                         let (receiver, length) = {
-                            let queue = self.queue.read().await;
+                            let queue = lock(&self.queue);
 
                             (queue.get(&id).cloned(), queue.len())
                         };
@@ -141,26 +182,37 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
                             if self
                                 .config
                                 .max_queue
-                                .is_some_and(|max_queue| max_queue >= length)
+                                .is_some_and(|max_queue| length >= max_queue)
                             {
                                 return Err(Error::MaxQueue);
                             };
 
                             let (send, recv) = watch_channel(None);
 
-                            self.queue.write().await.insert(id.clone(), recv);
+                            lock(&self.queue).insert(id.clone(), recv.clone());
+
+                            let queue_guard = OnDrop::new(|| {
+                                let mut queue = lock(&self.queue);
+
+                                if queue.get(&id).is_some_and(|r| r.same_channel(&recv)) {
+                                    queue.shift_remove(&id);
+                                    self.queue_changed.notify_waiters();
+                                }
+                            });
 
                             loop {
-                                let length = self.watchers.read().await.len();
+                                // enable before checking so a wakeup isn't missed
+                                let notified = self.queue_changed.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+
+                                let length = lock(&self.watchers).len();
 
                                 if length < max_concurrent {
-                                    let first_key = {
-                                        let queue = self.queue.read().await;
-                                        queue.first().map(|v| v.0).cloned()
-                                    };
+                                    let first_key = lock(&self.queue).first().map(|v| v.0).cloned();
 
-                                    if first_key == Some(id.clone()) {
-                                        self.queue.write().await.shift_remove(&id);
+                                    if first_key.as_ref() == Some(&id) {
+                                        drop(queue_guard);
 
                                         let response = self.insert_and_execute(id, func).await;
 
@@ -175,6 +227,8 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
                                         return response;
                                     }
                                 }
+
+                                notified.await;
                             }
                         }
                     } else {
@@ -191,13 +245,13 @@ impl<Id: Hash + Clone + Eq> CoalescionService<Id> {
 
     /// Fetches the amount of currently running tasks
     pub async fn current_task_count(&self) -> usize {
-        self.watchers.read().await.len()
+        lock(&self.watchers).len()
     }
 
     #[cfg(feature = "queue")]
     /// Fetches the current length of the queue
     pub async fn current_queue_len(&self) -> usize {
-        self.queue.read().await.len()
+        lock(&self.queue).len()
     }
 }
 
