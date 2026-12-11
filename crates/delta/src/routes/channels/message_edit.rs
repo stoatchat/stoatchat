@@ -1,6 +1,6 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    Database, Message, PartialMessage, User, tasks,
+    Database, Message, PartialMessage, User, UserFlagsValue, tasks,
     util::{permissions::DatabasePermissionQuery, reference::Reference},
 };
 use revolt_models::v0::{self, Embed};
@@ -21,6 +21,13 @@ pub async fn edit(
     msg: Reference<'_>,
     edit: Json<v0::DataEditMessage>,
 ) -> Result<Json<v0::Message>> {
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedSendMessages) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Send Messages".to_string()
+        }));
+    }
+
     let edit = edit.into_inner();
     edit.validate().map_err(|error| {
         create_error!(FailedValidation {
@@ -237,5 +244,31 @@ mod test {
             Status::Forbidden,
             "External emoji was edited into embed title without UseExternalEmojis"
         );
+    }
+
+    #[rocket::async_test]
+    async fn restricted_send_messages_blocks_edit() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&user).await;
+        let (channel, _, message) = harness.new_message(&user, &server, channels).await;
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedSendMessages])
+            .await;
+
+        let response = harness
+            .client
+            .patch(format!(
+                "/channels/{}/messages/{}",
+                channel.id(),
+                message.id
+            ))
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(json!({ "content": "edited" }).to_string())
+            .dispatch()
+            .await;
+        TestHarness::assert_restricted(response, "Send Messages").await;
     }
 }

@@ -187,6 +187,30 @@ static USERNAME_CODEPOINT_REGEX: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 
+pub struct UserFlagsValue(pub i32);
+
+impl UserFlagsValue {
+    pub fn has(&self, flag: UserFlags) -> bool {
+        self.has_value(flag as u32)
+    }
+    pub fn has_value(&self, bit: u32) -> bool {
+        let mask = 1 << bit;
+        self.0 & mask == mask
+    }
+
+    pub fn set(&mut self, flag: UserFlags, toggle: bool) -> &mut Self {
+        self.set_value(flag as u32, toggle)
+    }
+    pub fn set_value(&mut self, bit: u32, toggle: bool) -> &mut Self {
+        if toggle {
+            self.0 |= 1 << bit;
+        } else {
+            self.0 &= !(1 << bit);
+        }
+        self
+    }
+}
+
 #[allow(clippy::derivable_impls)]
 impl Default for User {
     fn default() -> Self {
@@ -814,10 +838,13 @@ impl User {
 
         account.delete_all_sessions(db, None).await?;
 
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Suspended, true);
+
         self.update(
             db,
             PartialUser {
-                flags: Some(UserFlags::SuspendedUntil as i32),
+                flags: Some(flags.0),
                 suspended_until: duration_days.and_then(|dur| {
                     Timestamp::now_utc().checked_add(iso8601_timestamp::Duration::days(dur as i64))
                 }),
@@ -857,10 +884,13 @@ impl User {
 
     /// Unsuspend the user
     pub async fn unsuspend(&mut self, db: &Database) -> Result<()> {
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Suspended, false);
+
         self.update(
             db,
             PartialUser {
-                flags: Some(0),
+                flags: Some(flags.0),
                 suspended_until: None,
                 ..Default::default()
             },
@@ -881,12 +911,15 @@ impl User {
 
     /// Mark as deleted
     pub async fn mark_deleted(&mut self, db: &Database) -> Result<()> {
+        let mut flags = UserFlagsValue(self.flags.unwrap_or_default());
+        flags.set(UserFlags::Deleted, true);
+
         self.update(
             db,
             PartialUser {
                 username: Some(format!("Deleted User {}", self.id)),
                 discriminator: Some("0000".to_string()),
-                flags: Some(2),
+                flags: Some(flags.0),
                 relations: Some(Vec::new()),
                 ..Default::default()
             },
@@ -970,7 +1003,37 @@ impl User {
 
 #[cfg(test)]
 mod tests {
-    use crate::User;
+    use crate::{User, UserFlagsValue};
+    use revolt_models::v0::UserFlags;
+
+    /// Wire values must stay stable: bits 0-3 match the pre-bitfield enum values (1, 2, 4, 8),
+    /// and the restriction flags take the next bits without colliding.
+    #[test]
+    fn user_flags_bit_positions() {
+        let expected = [
+            (UserFlags::Suspended, 1),
+            (UserFlags::Deleted, 2),
+            (UserFlags::Banned, 4),
+            (UserFlags::Spam, 8),
+            (UserFlags::RestrictedSendMessages, 16),
+            (UserFlags::RestrictedSendAttachments, 32),
+            (UserFlags::RestrictedSendFriendRequests, 64),
+            (UserFlags::RestrictedJoinVoice, 128),
+            (UserFlags::RestrictedCreateServer, 256),
+        ];
+
+        for (flag, value) in expected {
+            let mut flags = UserFlagsValue(0);
+            flags.set(flag.clone(), true);
+            assert_eq!(flags.0, value, "{flag:?}");
+            assert!(UserFlagsValue(value).has(flag.clone()));
+
+            // Unsetting one flag must not disturb the others
+            let mut all = UserFlagsValue(0b1_1111_1111);
+            all.set(flag.clone(), false);
+            assert_eq!(all.0, 0b1_1111_1111 & !value, "{flag:?}");
+        }
+    }
 
     #[test]
     fn username_validation_blocked_names() {
