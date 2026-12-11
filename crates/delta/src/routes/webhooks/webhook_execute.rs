@@ -100,6 +100,7 @@ mod test {
                     masquerade: None,
                     interactions: None,
                     flags: None,
+                    auto_ack: false,
                 })
                 .to_string(),
             )
