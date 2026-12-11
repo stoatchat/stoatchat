@@ -1,12 +1,14 @@
 use revolt_database::{
+    AuditLogEntryAction, Channel, Database, User,
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    voice::{sync_voice_permissions, VoiceClient},
-    AuditLogEntryAction, Database, User,
+    voice::{VoiceClient, sync_voice_permissions},
 };
 use revolt_models::v0;
-use revolt_permissions::{ChannelPermission, Override, OverrideField, PermissionQuery, calculate_channel_permissions};
-use revolt_result::{create_error, Result};
-use rocket::{serde::json::Json, State};
+use revolt_permissions::{
+    ChannelPermission, Override, OverrideField, PermissionQuery, calculate_channel_permissions,
+};
+use revolt_result::{Result, create_error};
+use rocket::{State, serde::json::Json};
 
 use crate::util::audit_log_reason::AuditLogReason;
 
@@ -37,13 +39,17 @@ pub async fn set_role_permissions(
 
     if let Some(server) = query.server_ref() {
         if let Some(role) = server.roles.get(&role_id) {
-            if server.owner != user.id
-                && role.rank <= query.get_member_rank().unwrap_or(i64::MIN)
-            {
+            if server.owner != user.id && role.rank <= query.get_member_rank().unwrap_or(i64::MIN) {
                 return Err(create_error!(NotElevated));
             }
 
-            let current_value: Override = role.permissions.into();
+            let current_value: Option<Override> = match &channel {
+                Channel::TextChannel {
+                    role_permissions, ..
+                } => role_permissions.get(&role_id).map(|&field| field.into()),
+                _ => None,
+            };
+
             permissions
                 .throw_permission_override(current_value, &data.permissions)
                 .await?;
@@ -201,6 +207,103 @@ mod tests {
     }
 
     #[rocket::async_test]
+    async fn cannot_lift_channel_deny_for_permission_missing_in_channel() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, session, moderator) = harness.new_user().await;
+
+        let (server, _) = harness.new_server(&owner).await;
+        let mut channel = harness.new_channel(&server).await;
+
+        let (mut member, _) = Member::create(&harness.db, &server, &moderator, None)
+            .await
+            .expect("Failed to add moderator member");
+
+        let manage_role = harness
+            .new_role(
+                &server,
+                0,
+                Some(OverrideField {
+                    a: ChannelPermission::ManagePermissions as i64,
+                    d: 0,
+                }),
+            )
+            .await;
+
+        // "Helpers" has ManageMessages server-wide...
+        let mut helpers = harness
+            .new_role(
+                &server,
+                1,
+                Some(OverrideField {
+                    a: ChannelPermission::ManageMessages as i64,
+                    d: 0,
+                }),
+            )
+            .await;
+        helpers
+            .update(
+                &harness.db,
+                &server.id,
+                PartialRole {
+                    rank: Some(1),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to re-rank helpers role");
+
+        // ...but the owner denies it in this channel.
+        channel
+            .set_role_permission(
+                &harness.db,
+                &helpers.id,
+                OverrideField {
+                    a: 0,
+                    d: ChannelPermission::ManageMessages as i64,
+                },
+            )
+            .await
+            .expect("Failed to set channel deny");
+
+        member
+            .update(
+                &harness.db,
+                PartialMember {
+                    roles: Some(vec![manage_role.id, helpers.id.clone()]),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .expect("Failed to assign roles");
+
+        let res = harness
+            .client
+            .put(format!(
+                "/channels/{}/permissions/{}",
+                channel.id(),
+                helpers.id
+            ))
+            .header(Header::new("x-session-token", session.token))
+            .json(&v0::DataSetRolePermissions {
+                permissions: Override {
+                    allow: ChannelPermission::ManageMessages as u64,
+                    deny: 0,
+                },
+            })
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::Forbidden);
+        assert!(matches!(
+            res.into_json::<Error>().await.unwrap().error_type,
+            ErrorType::CannotGiveMissingPermissions
+        ));
+    }
+
+    #[rocket::async_test]
     async fn owner_can_deny_own_view_via_role_permissions() {
         let harness = TestHarness::new().await;
         let (_, session, owner) = harness.new_user().await;
@@ -222,7 +325,11 @@ mod tests {
 
         let res = harness
             .client
-            .put(format!("/channels/{}/permissions/{}", channel.id(), role.id))
+            .put(format!(
+                "/channels/{}/permissions/{}",
+                channel.id(),
+                role.id
+            ))
             .header(Header::new("x-session-token", session.token))
             .json(&deny_view())
             .dispatch()
@@ -231,4 +338,3 @@ mod tests {
         assert_eq!(res.status(), Status::Ok);
     }
 }
-
