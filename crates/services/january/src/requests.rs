@@ -103,16 +103,31 @@ lazy_static! {
         .build();
 
     static ref IP_BLOCKLIST: IpFilter = IpFilter::block(&[
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "192.168.0.0/16",
-        "127.0.0.0/8",
-        "172.16.0.0/12",
-        "169.254.0.0/16",
-        "::1",
-        "::",
-        "fc00::/7",
-        "fc00::/10"
+        "0.0.0.0/8",       // this network
+        "10.0.0.0/8",      // private network (RFC 1918)
+        "100.64.0.0/10",   // CGNAT (RFC 6598)
+        "127.0.0.0/8",     // loopback
+        "169.254.0.0/16",  // link-local
+        "172.16.0.0/12",   // private network (RFC 1918)
+        "192.0.0.0/24",    // IETF protocol assignments (RFC 6890)
+        "192.0.2.0/24",    // documentation, TEST-NET-1 (RFC 5737)
+        "192.88.99.0/24",  // 6to4 relay (RFC 7526)
+        "192.168.0.0/16",  // private network (RFC 1918)
+        "198.18.0.0/15",   // benchmarking (RFC 2544)
+        "198.51.100.0/24", // documentation, TEST-NET-2 (RFC 5737)
+        "203.0.113.0/24",  // documentation, TEST-NET-3 (RFC 5737)
+        "224.0.0.0/4",     // multicast
+        "240.0.0.0/4",     // reserved
+        "::1",             // loopback
+        "::/96",           // IPv4-compatible (RFC 4291)
+        "64:ff9b::/96",    // NAT64 (RFC 6052)
+        "64:ff9b:1::/48",  // local-use NAT64 (RFC 8215)
+        "100::/64",        // discard (RFC 6666)
+        "2001:db8::/32",   // documentation (RFC 3849)
+        "2002::/16",       // 6to4 (RFC 3056)
+        "fc00::/7",        // unique local (RFC 4193)
+        "fe80::/10",       // link-local
+        "ff00::/8",        // multicast
         ]
     ).unwrap();
 }
