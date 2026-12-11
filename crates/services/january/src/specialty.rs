@@ -264,8 +264,12 @@ impl SpecialtySitesGenerator {
             path.trim_matches('/')
         );
 
-        let response = Request::new_from_str(&json_url).await?.response;
-        let body = read_body_limited(response, MAX_TEXT_BYTES).await?;
+        let request = Request::new_from_str(&json_url).await?;
+        if request.mime.subtype() != mime::JSON {
+            return Err(create_error!(ProxyError));
+        }
+
+        let body = read_body_limited(request.response, MAX_TEXT_BYTES).await?;
 
         let listings: Vec<serde_json::Value> =
             serde_json::from_slice(&body).map_err(|_| create_error!(ProxyError))?;
