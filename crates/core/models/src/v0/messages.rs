@@ -282,6 +282,10 @@ auto_derived!(
         ///
         /// https://docs.rs/revolt-models/latest/revolt_models/v0/enum.MessageFlags.html
         pub flags: Option<u32>,
+
+        /// Should this message be auto-acked. Defaults to false
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub auto_ack: bool,
     }
 
     /// Options for querying messages
