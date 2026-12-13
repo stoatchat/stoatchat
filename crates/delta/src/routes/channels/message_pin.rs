@@ -2,6 +2,7 @@ use revolt_database::{
     AMQP, AuditLogEntryAction, Channel, Database, PartialMessage, SystemMessage, User,
     util::{permissions::DatabasePermissionQuery, reference::Reference},
 };
+use revolt_models::v0::SYSTEM_USER_ID;
 use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
 use revolt_result::{Result, create_error};
 use rocket::State;
@@ -32,7 +33,7 @@ pub async fn message_pin(
                 .throw_if_lacking_channel_permission(ChannelPermission::ManageMessages)?;
         }
         Channel::DirectMessage { recipients, .. } => {
-            if !recipients.contains(&user.id) {
+            if !recipients.contains(&user.id) || recipients.iter().any(|id| id == SYSTEM_USER_ID) {
                 return Err(create_error!(MissingPermission {
                     permission: "ManageMessages".to_string()
                 }));
@@ -139,6 +140,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),

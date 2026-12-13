@@ -7,12 +7,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use lapin::{Channel, Connection, message::Delivery};
 use revolt_database::{Database, Message, SystemMessage, events::rabbit::*};
-use revolt_models::v0::{MessageAuthor, PushNotification};
+use revolt_models::v0::{MessageAuthor, PushNotification, SYSTEM_USER_ID};
 use stoat_otel::WideContextRepository;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-
-/// Author ID used for system messages
-const SYSTEM_AUTHOR_ID: &str = "00000000000000000000000000";
 
 fn system_actor(message: &Message) -> Option<&str> {
     match message.system.as_ref()? {
@@ -49,7 +46,7 @@ impl MessageConsumer {
         channel: &revolt_database::Channel,
     ) -> PushNotification {
         // system messages don't keep the acting user, so they fall back to the generic author
-        let user = if message.webhook.is_none() && message.author != SYSTEM_AUTHOR_ID {
+        let user = if message.webhook.is_none() && message.author != SYSTEM_USER_ID {
             match self.db.fetch_user(&message.author).await {
                 Ok(user) => Some(user.into_known_static(false).await),
                 Err(error) => {

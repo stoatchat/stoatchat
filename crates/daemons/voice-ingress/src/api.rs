@@ -199,6 +199,7 @@ pub async fn ingress(
                 EventV1::VoiceChannelLeave {
                     id: channel_id.clone(),
                     user: user_id.clone(),
+                    reason: None,
                 }
                 .p(channel_id.clone())
                 .await;
@@ -284,11 +285,10 @@ pub async fn ingress(
             // TODO: figure out how to track audio stream quality
 
             if event.event == "track_published" {
-                let mut disconnect = false;
+                let mut disconnect_reason = None;
 
                 if track.r#type == TrackType::Data as i32 {
-                    log::debug!("User published data");
-                    disconnect = true;
+                    disconnect_reason = Some("User published data");
                 };
 
                 if track.r#type == TrackType::Video as i32 {
@@ -297,26 +297,34 @@ pub async fn ingress(
                         && track.width * track.height
                             > user_limits.video_resolution[0] * user_limits.video_resolution[1]
                     {
-                        log::debug!("User published video with out of bounds resolution");
-                        disconnect = true;
+                        disconnect_reason =
+                            Some("User published video with out of bounds resolution");
                     };
 
                     if user_limits.video_aspect_ratio[0] != user_limits.video_aspect_ratio[1]
                         && !(user_limits.video_aspect_ratio[0]..=user_limits.video_aspect_ratio[1])
                             .contains(&(track.width as f32 / track.height as f32))
                     {
-                        log::debug!("User published video with out of bounds aspect ratio");
-                        disconnect = true;
+                        disconnect_reason =
+                            Some("User published video with out of bounds aspect ratio");
                     };
                 };
 
-                if disconnect {
+                if let Some(disconnect_reason) = disconnect_reason {
                     log::debug!(
-                        "Removing user {user_id} from channel {channel_id} {event:?} due to forbidden track."
+                        "Removing user {user_id} from channel {channel_id} {event:?} due to forbidden track: {disconnect_reason}"
                     );
 
                     let _ = voice_client.remove_user(node, user_id, channel_id).await;
                     delete_voice_state(&channel, user_id).await?;
+
+                    EventV1::VoiceChannelLeave {
+                        id: channel_id.clone(),
+                        user: user_id.clone(),
+                        reason: Some(disconnect_reason.to_string()),
+                    }
+                    .p(channel_id.clone())
+                    .await;
 
                     return Ok(EmptyResponse);
                 };

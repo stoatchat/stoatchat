@@ -3,7 +3,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_config::{FeaturesLimits, capture_error, config};
 use revolt_models::v0::{
     self, BulkMessageResponse, DataMessageSend, Embed, MessageAuthor, MessageFlags, MessageSort,
-    MessageWebhook, ReplyIntent, SendableEmbed, Text,
+    MessageWebhook, ReplyIntent, SYSTEM_USER_ID, SendableEmbed, Text,
 };
 use revolt_permissions::{ChannelPermission, PermissionValue, calculate_channel_permissions};
 use revolt_result::{ErrorType, Result, ToRevoltError};
@@ -354,7 +354,7 @@ impl Message {
         let (author_id, webhook) = match &author {
             MessageAuthor::User(user) => (user.id.clone(), None),
             MessageAuthor::Webhook(webhook) => (webhook.id.clone(), Some((*webhook).clone())),
-            MessageAuthor::System { .. } => ("00000000000000000000000000".to_string(), None),
+            MessageAuthor::System { .. } => (SYSTEM_USER_ID.to_string(), None),
         };
 
         // Start constructing the message
@@ -389,9 +389,14 @@ impl Message {
             mut role_mentions,
             mut mentions_everyone,
             mut mentions_online,
-            emojis,
+            mut emojis,
             ..
         } = message_mentions;
+
+        emojis.extend(Message::collect_emojis(
+            None,
+            data.embeds.as_deref().unwrap_or_default(),
+        ));
 
         if allow_mass_mentions && server_id.is_some() && !role_mentions.is_empty() {
             let server_data = db
@@ -900,12 +905,47 @@ impl Message {
         Ok(())
     }
 
+    /// Collect custom emoji IDs used in message content and embed text
+    pub fn collect_emojis(content: Option<&str>, embeds: &[SendableEmbed]) -> HashSet<String> {
+        let embed_text = embeds
+            .iter()
+            .flat_map(|embed| [embed.title.as_deref(), embed.description.as_deref()])
+            .flatten();
+
+        content
+            .into_iter()
+            .chain(embed_text)
+            .flat_map(|text| revolt_parser::parse_message(text).emojis)
+            .collect()
+    }
+
+    /// Ensure the given emoji IDs may be used in this channel with these permissions
+    pub async fn validate_external_emojis(
+        db: &Database,
+        channel: &Channel,
+        permissions: &PermissionValue,
+        emoji_ids: &[String],
+    ) -> Result<()> {
+        if let Some(server_id) = channel.server()
+            && Message::any_foreign_emoji(db, server_id, emoji_ids).await?
+        {
+            permissions
+                .throw_if_lacking_channel_permission(ChannelPermission::UseExternalEmojis)?;
+        }
+
+        Ok(())
+    }
+
     /// Check whether any of the given emoji IDs belong to a server other than `server_id`
     async fn any_foreign_emoji(
         db: &Database,
         server_id: &str,
         emoji_ids: &[String],
     ) -> Result<bool> {
+        if emoji_ids.is_empty() {
+            return Ok(false);
+        }
+
         let resolved = db.fetch_emojis(emoji_ids).await.map_err(|e| {
             revolt_config::capture_error(&e);
             create_database_error!("find", "emojis")
@@ -1165,7 +1205,7 @@ impl SystemMessage {
         Message {
             id: Ulid::new().to_string(),
             channel,
-            author: "00000000000000000000000000".to_string(),
+            author: SYSTEM_USER_ID.to_string(),
             system: Some(self),
 
             ..Default::default()
@@ -1175,7 +1215,12 @@ impl SystemMessage {
 
 impl Interactions {
     /// Validate interactions info is correct
-    pub async fn validate(&self, db: &Database, permissions: &PermissionValue) -> Result<()> {
+    pub async fn validate(
+        &self,
+        db: &Database,
+        channel: &Channel,
+        permissions: &PermissionValue,
+    ) -> Result<()> {
         let config = config().await;
 
         if let Some(reactions) = &self.reactions {
@@ -1190,6 +1235,14 @@ impl Interactions {
                     return Err(create_error!(InvalidOperation));
                 }
             }
+
+            let emoji_ids: Vec<String> = reactions
+                .iter()
+                .filter(|reaction| Ulid::from_str(reaction).is_ok())
+                .cloned()
+                .collect();
+
+            Message::validate_external_emojis(db, channel, permissions, &emoji_ids).await?;
         }
 
         Ok(())

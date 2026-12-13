@@ -80,7 +80,10 @@ impl Tenor {
             TenorError::HttpError
         })?;
 
-        Ok(Arc::new(serde_json::from_str(&text).unwrap()))
+        serde_json::from_str(&text).map(Arc::new).map_err(|e| {
+            revolt_config::capture_error(&e);
+            TenorError::HttpError
+        })
     }
 
     pub async fn search(

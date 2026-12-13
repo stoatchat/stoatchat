@@ -178,6 +178,8 @@ topic = "chat.revolt.app"
 
 [january]
 blocked_domains = []
+# Base URLs of InstaFix-compatible fallback embed proxies for Instagram links, tried in order (set to [] to disable)
+instagram_embed_proxies = ["https://eeinstagram.com", "https://uuinstagram.com"]
 
 [files]
 # Encryption key for stored files

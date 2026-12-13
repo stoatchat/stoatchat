@@ -355,7 +355,7 @@ pub enum EventV1 {
         exclude_session_id: Option<String>,
     },
 
-    /// Voice events
+    // Voice events
     VoiceChannelJoin {
         id: String,
         state: UserVoiceState,
@@ -363,6 +363,8 @@ pub enum EventV1 {
     VoiceChannelLeave {
         id: String,
         user: String,
+        /// The reason the user was removed by the server. Debug information only.
+        reason: Option<String>,
     },
     VoiceChannelMove {
         user: String,

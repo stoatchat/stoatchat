@@ -456,6 +456,7 @@ impl Channel {
         match self {
             Channel::TextChannel {
                 id,
+                server,
                 role_permissions,
                 ..
             } => {
@@ -473,7 +474,7 @@ impl Channel {
                     .into(),
                     clear: vec![],
                 }
-                .p(id.clone())
+                .p(server.clone())
                 .await;
 
                 Ok(())
@@ -497,13 +498,17 @@ impl Channel {
 
         let id = self.id().to_string();
         db.update_channel(&id, &partial, remove.clone()).await?;
+        let bcast = match self {
+            Channel::TextChannel { server, .. } => server.clone(),
+            _ => id.clone(),
+        };
 
         EventV1::ChannelUpdate {
             id: id.clone(),
             data: partial.into(),
             clear: remove.into_iter().map(|v| v.into()).collect(),
         }
-        .p(id)
+        .p(bcast)
         .await;
 
         Ok(())
