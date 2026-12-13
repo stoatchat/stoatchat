@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::{
-    events::client::EventV1, Database, File, PartialServer, Server, SystemMessage, User, AMQP,
+    AMQP, Database, File, PartialServer, Server, SystemMessage, User, events::client::EventV1,
 };
 
 #[cfg(feature = "mongodb")]
@@ -467,6 +467,7 @@ impl Channel {
         match self {
             Channel::TextChannel {
                 id,
+                server,
                 role_permissions,
                 ..
             } => {
@@ -484,7 +485,7 @@ impl Channel {
                     .into(),
                     clear: vec![],
                 }
-                .p(id.clone())
+                .p(server.clone())
                 .await;
 
                 Ok(())
@@ -508,13 +509,17 @@ impl Channel {
 
         let id = self.id().to_string();
         db.update_channel(&id, &partial, remove.clone()).await?;
+        let bcast = match self {
+            Channel::TextChannel { server, .. } => server.clone(),
+            _ => id.clone(),
+        };
 
         EventV1::ChannelUpdate {
             id: id.clone(),
             data: partial.into(),
             clear: remove.into_iter().map(|v| v.into()).collect(),
         }
-        .p(id)
+        .p(bcast)
         .await;
 
         Ok(())
@@ -902,9 +907,9 @@ impl IntoDocumentPath for FieldsChannel {
 
 #[cfg(test)]
 mod tests {
-    use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-    use lapin::{ExchangeKind, options::ExchangeDeclareOptions, types::FieldTable};
     use crate::{fixture, util::permissions::DatabasePermissionQuery};
+    use lapin::{ExchangeKind, options::ExchangeDeclareOptions, types::FieldTable};
+    use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
 
     #[tokio::test]
     async fn permissions_group_channel() {
@@ -916,19 +921,25 @@ mod tests {
                 channel channel 3);
 
             let mut query = DatabasePermissionQuery::new(&db, &owner).channel(&channel);
-            assert!(calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
 
             let mut query = DatabasePermissionQuery::new(&db, &member1).channel(&channel);
-            assert!(calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
 
             let mut query = DatabasePermissionQuery::new(&db, &member2).channel(&channel);
-            assert!(!calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                !calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
         });
     }
 
@@ -942,19 +953,25 @@ mod tests {
                 channel channel 3);
 
             let mut query = DatabasePermissionQuery::new(&db, &owner).channel(&channel);
-            assert!(calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
 
             let mut query = DatabasePermissionQuery::new(&db, &moderator).channel(&channel);
-            assert!(calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
 
             let mut query = DatabasePermissionQuery::new(&db, &user).channel(&channel);
-            assert!(!calculate_channel_permissions(&mut query)
-                .await
-                .has_channel_permission(ChannelPermission::SendMessage));
+            assert!(
+                !calculate_channel_permissions(&mut query)
+                    .await
+                    .has_channel_permission(ChannelPermission::SendMessage)
+            );
         });
     }
 }
