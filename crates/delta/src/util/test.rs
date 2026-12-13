@@ -50,6 +50,11 @@ impl TestHarness {
             .collect()
     }
 
+    /// Emails are uniquely indexed in the shared test database
+    pub fn rand_email(domain: &str) -> String {
+        format!("{}@{domain}", TestHarness::rand_string().to_lowercase())
+    }
+
     pub async fn new_user(&self) -> (Account, Session, User) {
         let user = User::create(&self.db, TestHarness::rand_string(), None, None)
             .await
@@ -242,7 +247,10 @@ impl TestHarness {
             nsfw: false,
         };
 
-        emoji.create(&self.db).await.expect("Failed to create emoji");
+        emoji
+            .create(&self.db)
+            .await
+            .expect("Failed to create emoji");
         emoji
     }
 }

@@ -34,6 +34,7 @@ mod tests {
     #[rocket::async_test]
     async fn success() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, _) = harness.new_user().await;
 
         let totp = Totp::Enabled {
@@ -41,7 +42,7 @@ mod tests {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let ticket = MFATicket::new(account.id.to_string(), true);
@@ -56,7 +57,7 @@ mod tests {
 
         assert_eq!(res.status(), Status::NoContent);
 
-        let (_, code) = harness.assert_email("delete_account@smtp.test").await;
+        let (_, code) = harness.assert_email(&email).await;
         let res = harness.client
             .put("/auth/account/delete")
             .header(ContentType::JSON)
@@ -75,6 +76,7 @@ mod tests {
     #[rocket::async_test]
     async fn fail_mfa() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, _) = harness.new_user().await;
 
         let totp = Totp::Enabled {
@@ -82,7 +84,7 @@ mod tests {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let res = harness.client
