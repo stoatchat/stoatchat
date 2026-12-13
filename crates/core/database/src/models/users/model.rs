@@ -274,7 +274,6 @@ impl User {
         let system = User::fetch_or_create_system(db).await?;
         let channel = Channel::create_dm(db, &system, self).await?;
 
-        let author: v0::User = system.clone().into(db, Some(&system)).await;
         let model_user = system.clone().into_known_static(false).await;
 
         let mut message = Message {
@@ -288,8 +287,7 @@ impl User {
         message
             .send(
                 db,
-                Some(amqp),
-                v0::MessageAuthor::User(&author),
+                amqp,
                 Some(model_user),
                 None,
                 &channel,

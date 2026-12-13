@@ -155,7 +155,7 @@ impl TestHarness {
         let channel = &channels[0];
         let message = Message::create_from_api(
             &self.db,
-            None,
+            &self.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Test message".to_string()),
@@ -222,7 +222,7 @@ impl TestHarness {
         panic!("Email not found.")
     }
 
-    pub async fn new_bot(&self, user: &User,) -> (Bot, User) {
+    pub async fn new_bot(&self, user: &User) -> (Bot, User) {
         let (bot, bot_user) = Bot::create(&self.db, TestHarness::rand_string(), user, None)
             .await
             .expect("`Bot`");

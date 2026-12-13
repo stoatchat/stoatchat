@@ -123,16 +123,11 @@ pub async fn ingress(
                     .await?;
 
                 call_started_message
-                    .send(
+                    .send_without_notifications(
                         db,
-                        Some(amqp),
-                        v0::MessageAuthor::System {
-                            username: &user.username,
-                            avatar: user.avatar.as_ref().map(|file| file.id.as_ref()),
-                        },
                         None,
                         None,
-                        &channel,
+                        matches!(channel, Channel::DirectMessage { .. }),
                         false,
                     )
                     .await?;
