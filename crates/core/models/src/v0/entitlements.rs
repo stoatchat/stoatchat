@@ -43,6 +43,8 @@ macro_rules! entitlement_keys {
 entitlement_keys! {
     /// UpcomingSubscription
     UpcomingSubscription = "01M4RAYY7V89HXNNNJNN7003CE", "upcoming_subscription";
+    /// Stoat Staff
+    StoatStaff = "01M9VFJ37S00000000000ST0AT", "stoat_staff";
 }
 
 auto_derived!(
