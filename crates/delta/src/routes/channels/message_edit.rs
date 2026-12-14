@@ -55,6 +55,12 @@ pub async fn edit(
         return Err(create_error!(CannotEditMessage));
     }
 
+    if message.voice.is_some() && edit.content.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(create_error!(FailedValidation {
+            error: "Content is not permitted in voice messages".to_string()
+        }));
+    }
+
     message.edited = Some(Timestamp::now_utc());
     let mut partial = PartialMessage {
         edited: message.edited,

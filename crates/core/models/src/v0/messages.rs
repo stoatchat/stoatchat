@@ -47,8 +47,7 @@ auto_derived_partial!(
         /// Voice message
         ///
         /// This field contains the preview metadata shown to clients.
-        /// When this is specified, there must also be exactly one audio attachment.
-        /// The content field should be used as the transcription, however mentions will be scrubbed.
+        /// When this is specified, there must also be exactly one audio attachment and no content.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub voice: Option<VoiceMessage>,
         /// Time at which this message was last edited
@@ -274,7 +273,7 @@ auto_derived!(
         pub attachments: Option<Vec<String>>,
         /// Metadata for voice messages.
         ///
-        /// Must be accompanied by a single attachment with an audio file.
+        /// Must be accompanied by a single attachment with an audio file, and no content.
         #[cfg_attr(feature = "validator", validate)]
         pub voice: Option<VoiceMessage>,
         /// Messages to reply to

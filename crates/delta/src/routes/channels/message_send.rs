@@ -1008,6 +1008,14 @@ mod test {
                     "embeds": [{ "title": "embed" }],
                 }),
             ),
+            (
+                "content",
+                json!({
+                    "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
+                    "voice": voice,
+                    "content": "hi",
+                }),
+            ),
         ];
 
         for (case, body) in cases {
@@ -1060,31 +1068,11 @@ mod test {
         let harness = TestHarness::new().await;
         let (server, channels, session, user) = voice_setup(&harness).await;
         let channel = channels[0].id();
-        let role = harness.new_role(&server, 1, None).await;
         let (_, _, other_user) = harness.new_user().await;
         let (_, _, other_message) = harness
             .new_message(&other_user, &server, channels.clone())
             .await;
         let voice = json!({ "preview": [0, 1, 2, 3, 4, 5, 6, 7] });
-
-        // Mentions within the content are scrubbed
-        let (status, body) = send_message(
-            &harness,
-            session_header(&session),
-            channel,
-            json!({
-                "attachments": [new_attachment(&harness, &user, "audio/ogg").await],
-                "voice": voice,
-                "content": format!("<@{}> <%{}> @everyone @online", other_user.id, role.id),
-            }),
-        )
-        .await;
-        assert_eq!(status, Status::Ok, "{body}");
-        assert!(body["mentions"].is_null(), "User mentioned: {body}");
-        assert!(body["role_mentions"].is_null(), "Role mentioned: {body}");
-        let flags = MessageFlagsValue(body["flags"].as_u64().unwrap_or_default() as u32);
-        assert!(!flags.has(MessageFlags::MentionsEveryone));
-        assert!(!flags.has(MessageFlags::MentionsOnline));
 
         // Replies may still mention their author
         let (status, body) = send_message(
@@ -1129,7 +1117,15 @@ mod test {
         .await;
         assert_eq!(status, Status::Ok, "{text_message}");
 
-        for message in [&voice_message, &text_message] {
+        for (message, body, expected) in [
+            (&voice_message, json!({ "content": "edited" }), Status::BadRequest),
+            (&voice_message, json!({ "embeds": [{ "title": "embed" }] }), Status::Ok),
+            (
+                &text_message,
+                json!({ "content": "edited", "embeds": [{ "title": "embed" }] }),
+                Status::Ok,
+            ),
+        ] {
             let response = harness
                 .client
                 .patch(format!(
@@ -1138,10 +1134,10 @@ mod test {
                 ))
                 .header(ContentType::JSON)
                 .header(session_header(&session))
-                .body(json!({ "content": "edited", "embeds": [{ "title": "embed" }] }).to_string())
+                .body(body.to_string())
                 .dispatch()
                 .await;
-            assert_eq!(response.status(), Status::Ok);
+            assert_eq!(response.status(), expected, "Editing with {body}");
         }
 
         let voice_message = harness
@@ -1154,6 +1150,7 @@ mod test {
             "Embeds added to voice message"
         );
         assert!(voice_message.voice.is_some());
+        assert!(voice_message.content.is_none(), "Content added to voice message");
 
         let text_message = harness
             .db

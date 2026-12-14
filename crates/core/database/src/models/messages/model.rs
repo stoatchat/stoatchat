@@ -331,6 +331,10 @@ impl Message {
                 }));
             } else if user.as_ref().is_none_or(|u| u.bot.is_some()) {
                 return Err(create_error!(IsBot));
+            } else if data.content.as_ref().is_some_and(|c| !c.is_empty()) {
+                return Err(create_error!(FailedValidation {
+                    error: "Content is not permitted in voice messages".to_string()
+                }));
             } else if data
                 .embeds
                 .as_ref()
@@ -444,11 +448,6 @@ impl Message {
             None,
             data.embeds.as_deref().unwrap_or_default(),
         ));
-
-        if data.voice.is_some() && (!role_mentions.is_empty() || !user_mentions.is_empty()) {
-            role_mentions.clear();
-            user_mentions.clear();
-        }
 
         if allow_mass_mentions && server_id.is_some() && !role_mentions.is_empty() {
             let server_data = db
