@@ -5,9 +5,9 @@ use serde::Deserialize;
 pub struct FxTwitterStatusFacets {
     pub r#type: String,
     pub indices: (usize, usize),
-    display: String,
-    original: String,
-    replacement: String,
+    display: Option<String>,
+    original: Option<String>,
+    replacement: Option<String>,
 }
 
 #[allow(unused)]

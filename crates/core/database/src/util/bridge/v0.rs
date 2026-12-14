@@ -1,8 +1,8 @@
 use iso8601_timestamp::Timestamp;
 use revolt_models::v0::*;
-use revolt_permissions::{calculate_user_permissions, UserPermission};
+use revolt_permissions::{UserPermission, calculate_user_permissions};
 
-use crate::{util::permissions::DatabasePermissionQuery, Database};
+use crate::{Database, util::permissions::DatabasePermissionQuery};
 
 impl crate::Bot {
     pub fn into_public_bot(self, user: crate::User) -> PublicBot {
@@ -69,7 +69,7 @@ impl From<crate::Invite> for Invite {
                 channel,
                 max_uses,
                 uses,
-                expires
+                expires,
             } => Invite::Group {
                 code,
                 creator,
@@ -77,7 +77,6 @@ impl From<crate::Invite> for Invite {
                 max_uses,
                 uses,
                 expires,
-
             },
             crate::Invite::Server {
                 code,
@@ -652,6 +651,52 @@ impl From<Masquerade> for crate::Masquerade {
     }
 }
 
+impl From<crate::NotificationSettingPreference> for NotificationSettingPreference {
+    fn from(value: crate::NotificationSettingPreference) -> Self {
+        match value {
+            crate::NotificationSettingPreference::AllMessages => {
+                NotificationSettingPreference::AllMessages
+            }
+            crate::NotificationSettingPreference::Mentions => NotificationSettingPreference::Mentions,
+            crate::NotificationSettingPreference::None => NotificationSettingPreference::None,
+        }
+    }
+}
+
+impl From<NotificationSettingPreference> for crate::NotificationSettingPreference {
+    fn from(value: NotificationSettingPreference) -> Self {
+        match value {
+            NotificationSettingPreference::AllMessages => {
+                crate::NotificationSettingPreference::AllMessages
+            }
+            NotificationSettingPreference::Mentions => crate::NotificationSettingPreference::Mentions,
+            NotificationSettingPreference::None => crate::NotificationSettingPreference::None,
+        }
+    }
+}
+
+impl From<crate::NotificationSetting> for NotificationSetting {
+    fn from(value: crate::NotificationSetting) -> Self {
+        NotificationSetting {
+            channel: value.channel,
+            server: value.server,
+            user: value.user,
+            preference: value.preference.into(),
+        }
+    }
+}
+
+impl From<NotificationSetting> for crate::NotificationSetting {
+    fn from(value: NotificationSetting) -> Self {
+        crate::NotificationSetting {
+            channel: value.channel,
+            server: value.server,
+            user: value.user,
+            preference: value.preference.into(),
+        }
+    }
+}
+
 impl From<crate::PolicyChange> for PolicyChange {
     fn from(value: crate::PolicyChange) -> Self {
         PolicyChange {
@@ -993,7 +1038,7 @@ impl From<crate::Role> for Role {
             hoist: value.hoist,
             rank: value.rank,
             icon: value.icon.map(|f| f.into()),
-            owner: value.owner
+            owner: value.owner,
         }
     }
 }
@@ -1008,7 +1053,7 @@ impl From<Role> for crate::Role {
             hoist: value.hoist,
             rank: value.rank,
             icon: value.icon.map(|f| f.into()),
-            owner: value.owner
+            owner: value.owner,
         }
     }
 }
@@ -1023,7 +1068,7 @@ impl From<crate::PartialRole> for PartialRole {
             hoist: value.hoist,
             rank: value.rank,
             icon: value.icon.map(|f| f.into()),
-            owner: value.owner
+            owner: value.owner,
         }
     }
 }
@@ -1038,7 +1083,7 @@ impl From<PartialRole> for crate::PartialRole {
             hoist: value.hoist,
             rank: value.rank,
             icon: value.icon.map(|f| f.into()),
-            owner: value.owner
+            owner: value.owner,
         }
     }
 }
@@ -1290,6 +1335,7 @@ impl From<User> for crate::User {
             flags: Some(value.flags as i32),
             privileged: value.privileged,
             bot: value.bot.map(Into::into),
+            ratelimit_overrides: None,
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: None,

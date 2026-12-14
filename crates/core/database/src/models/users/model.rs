@@ -1,9 +1,9 @@
 use std::{collections::HashSet, str::FromStr, sync::OnceLock, time::Duration};
 
 use crate::{
+    AMQP, Channel, Database, File, Message, RatelimitEvent,
     events::client::EventV1,
     util::email::{email_templates, send_email},
-    Database, File, RatelimitEvent, AMQP,
 };
 
 use futures::future::join_all;
@@ -11,10 +11,10 @@ use iso8601_timestamp::Timestamp;
 use once_cell::sync::Lazy;
 use rand::seq::SliceRandom;
 use regex::{Regex, RegexBuilder};
-use revolt_config::{config, FeaturesLimits};
-use revolt_models::v0::{self, EntitlementKey, UserBadges, UserFlags};
+use revolt_config::{FeaturesLimits, config};
+use revolt_models::v0::{self, EntitlementKey, SYSTEM_USER_ID, UserBadges, UserFlags};
 use revolt_presence::filter_online;
-use revolt_result::{create_error, Result};
+use revolt_result::{Result, create_error};
 use serde_json::json;
 use ulid::Ulid;
 
@@ -94,6 +94,8 @@ auto_derived_partial!(
         /// Bot information
         #[serde(skip_serializing_if = "Option::is_none")]
         pub bot: Option<BotInformation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub ratelimit_overrides: Option<Vec<String>>,
 
         /// Time until user is unsuspended
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,6 +259,7 @@ impl Default for User {
             privileged: Default::default(),
             bot: Default::default(),
             suspended_until: Default::default(),
+            ratelimit_overrides: Default::default(),
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: Default::default(),
         }
@@ -293,6 +296,61 @@ impl User {
 
         db.insert_user(&user).await?;
         Ok(user)
+    }
+
+    /// Fetch the official system account, creating it if it doesn't exist yet
+    pub async fn fetch_or_create_system(db: &Database) -> Result<User> {
+        if let Ok(user) = db.fetch_user(SYSTEM_USER_ID).await {
+            return Ok(user);
+        }
+
+        let user = User {
+            id: SYSTEM_USER_ID.to_string(),
+            username: "Stoat".to_string(),
+            discriminator: "0000".to_string(),
+            last_acknowledged_policy_change: Timestamp::now_utc(),
+            ..Default::default()
+        };
+
+        match db.insert_user(&user).await {
+            Ok(()) => Ok(user),
+            // Another node may have created it concurrently
+            Err(_) => db.fetch_user(SYSTEM_USER_ID).await,
+        }
+    }
+
+    /// Send a direct message to this user from the official system account
+    pub async fn send_system_dm(
+        &self,
+        db: &Database,
+        amqp: &AMQP,
+        content: String,
+    ) -> Result<Message> {
+        let system = User::fetch_or_create_system(db).await?;
+        let channel = Channel::create_dm(db, &system, self).await?;
+
+        let model_user = system.clone().into_known_static(false).await;
+
+        let mut message = Message {
+            id: Ulid::new().to_string(),
+            channel: channel.id().to_string(),
+            author: system.id.clone(),
+            content: Some(content),
+            ..Default::default()
+        };
+
+        message
+            .send(
+                db,
+                amqp,
+                Some(model_user),
+                None,
+                &channel,
+                false,
+            )
+            .await?;
+
+        Ok(message)
     }
 
     /// Get limits for this user
@@ -652,6 +710,10 @@ impl User {
         amqp: &AMQP,
         target: &mut User,
     ) -> Result<()> {
+        if target.id == SYSTEM_USER_ID {
+            return Err(create_error!(InvalidOperation));
+        }
+
         match self.relationship_with(&target.id) {
             RelationshipStatus::User => Err(create_error!(NoEffect)),
             RelationshipStatus::Friend => Err(create_error!(AlreadyFriends)),
@@ -724,6 +786,10 @@ impl User {
 
     /// Block another user
     pub async fn block_user(&mut self, db: &Database, target: &mut User) -> Result<()> {
+        if target.id == SYSTEM_USER_ID {
+            return Err(create_error!(InvalidOperation));
+        }
+
         match self.relationship_with(&target.id) {
             RelationshipStatus::User | RelationshipStatus::Blocked => Err(create_error!(NoEffect)),
             RelationshipStatus::BlockedOther => {
@@ -952,10 +1018,11 @@ impl User {
         let config = config().await;
         let badges = self.badges.unwrap_or_default() as u32;
 
-        if let Some(cutoff) = config.api.users.early_adopter_cutoff {
-            if Ulid::from_string(&self.id).unwrap().timestamp_ms() < cutoff {
-                return badges + UserBadges::EarlyAdopter as u32;
-            };
+        if let Some(cutoff) = config.api.users.early_adopter_cutoff
+            && self.id != SYSTEM_USER_ID
+            && Ulid::from_string(&self.id).unwrap().timestamp_ms() < cutoff
+        {
+            return badges + UserBadges::EarlyAdopter as u32;
         };
 
         badges
@@ -1084,8 +1151,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_user() {
-        use revolt_result::Result;
         use lapin::{ExchangeKind, options::ExchangeDeclareOptions, types::FieldTable};
+        use revolt_result::Result;
 
         database_test!(|db| async move {
             let mut created_clean = User::create(&db, "Test".to_string(), None, None)
@@ -1170,9 +1237,13 @@ mod tests {
 
             // Removing the banner without any other field changes used to
             // send MongoDB an empty $set, which it rejects outright.
-            user.update(&db, PartialUser::default(), vec![FieldsUser::ProfileBackground])
-                .await
-                .unwrap();
+            user.update(
+                &db,
+                PartialUser::default(),
+                vec![FieldsUser::ProfileBackground],
+            )
+            .await
+            .unwrap();
 
             assert!(user.profile.as_ref().unwrap().background.is_none());
         });

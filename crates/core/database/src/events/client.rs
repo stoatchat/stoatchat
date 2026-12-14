@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 use revolt_models::v0::{
     AppendMessage, Channel, ChannelSlowmode, ChannelUnread, ChannelVoiceState, Emoji, Entitlement,
     FieldsChannel, FieldsMember, FieldsMessage, FieldsRole, FieldsServer, FieldsUser,
-    FieldsWebhook, Member, MemberCompositeKey, Message, PartialChannel, PartialEmoji,
-    PartialMember, PartialMessage, PartialRole, PartialServer, PartialUser, PartialUserVoiceState,
-    PartialWebhook, PolicyChange, RemovalIntention, Report, Server, User, UserSettings,
-    UserVoiceState, Webhook,
+    FieldsWebhook, Member, MemberCompositeKey, Message, NotificationSetting, PartialChannel,
+    PartialEmoji, PartialMember, PartialMessage, PartialRole, PartialServer, PartialUser,
+    PartialUserVoiceState, PartialWebhook, PolicyChange, RemovalIntention, Report, Server, User,
+    UserSettings, UserVoiceState, Webhook,
 };
 
-use crate::{Account, Database, Session, amqp::get_amqp};
+use crate::{Account, Session, amqp::get_amqp};
 
 /// Ping Packet
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -34,6 +34,7 @@ pub struct ReadyPayloadFields {
     pub channel_unreads: bool,
     pub policy_changes: bool,
     pub entitlements: bool,
+    pub notification_settings: bool,
 }
 
 impl Default for ReadyPayloadFields {
@@ -49,6 +50,7 @@ impl Default for ReadyPayloadFields {
             channel_unreads: false,
             policy_changes: true,
             entitlements: true,
+            notification_settings: false,
         }
     }
 }
@@ -95,6 +97,7 @@ pub enum EventV1 {
 
         #[serde(skip_serializing_if = "Option::is_none")]
         entitlements: Option<Vec<Entitlement>>,
+        notification_settings: Option<Vec<NotificationSetting>>,
     },
 
     /// Ping response
@@ -361,7 +364,7 @@ pub enum EventV1 {
         exclude_session_id: Option<String>,
     },
 
-    /// Voice events
+    // Voice events
     VoiceChannelJoin {
         id: String,
         state: UserVoiceState,
@@ -369,6 +372,8 @@ pub enum EventV1 {
     VoiceChannelLeave {
         id: String,
         user: String,
+        /// The reason the user was removed by the server. Debug information only.
+        reason: Option<String>,
     },
     VoiceChannelMove {
         user: String,

@@ -1,34 +1,52 @@
 name: Backport
 
+# GitHub blocks pull_request_target on public repositories now...
 on:
-  pull_request_target:
-    types: [closed, labeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the merged pull request to backport
+        required: true
+        type: number
 
 permissions: {}
 
 jobs:
   backport:
     name: Backport pull request
-    if: >-
-      ${{ github.event.pull_request.merged
-      && contains(join(github.event.pull_request.labels.*.name, ' '), 'backport:release/') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
+      - name: Find the merged pull request
+        id: pr
+        if: ${{ github.event_name == 'push' }}
+        uses: jwalton/gh-find-current-pr@f3d61b485d2801773f7a07b2aaa3306bd8f8e653 # v1.3.5
+        with:
+          state: all
+
       - id: app-token
+        if: ${{ inputs.pr_number || steps.pr.outputs.number }}
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.GH_STOAT_RELEASE_APP_ID }}
           private-key: ${{ secrets.GH_STOAT_RELEASE_APP_PRIVATE_KEY }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.pr_number || steps.pr.outputs.number }}
         with:
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
       - name: Create backport pull requests
+        if: ${{ inputs.pr_number || steps.pr.outputs.number }}
         uses: korthout/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4.7.0
         with:
           github_token: ${{ steps.app-token.outputs.token }}
+          source_pr_number: ${{ inputs.pr_number || steps.pr.outputs.number }}
           label_pattern: '^backport:(release/.+)$'
           add_labels: backport
           pull_title: '${pull_title}'
