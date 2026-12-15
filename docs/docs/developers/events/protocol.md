@@ -153,6 +153,7 @@ Data for use by client, data structures match the API specification.
     "user_settings"?: [{..}],
     "channel_unreads"?: [{..}],
     "policy_changes"?: [{..}],
+    "entitlements"?: [{..}],
     "notification_settings"?: [{..}],
 }
 ```
@@ -531,6 +532,21 @@ Your relationship with another user has changed.
 
 - `user` field contains a User object.
 - `status` field matches Relationship Status in API.
+
+### EntitlementsUpdate
+
+Your entitlements have changed, for example a premium subscription started, was renewed or ended.
+
+```json
+{
+  "type": "EntitlementsUpdate",
+  "entitlements": [{..}]
+}
+```
+
+- `entitlements` lists every entitlement you currently hold and replaces any earlier list; objects match Entitlement in API, as returned by `GET /users/@me/entitlements`.
+- Only sent to your own sessions.
+- An entitlement that simply reaches its `expires_at` does not send this event => compare `expires_at` against the current time.
 
 ### UserPlatformWipe
 

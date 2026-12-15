@@ -140,6 +140,7 @@ impl handshake::server::Callback for WebsocketHandshakeCallback {
                 user_settings: Vec::new(),
                 channel_unreads: false,
                 policy_changes: false,
+                entitlements: false,
                 notification_settings: false,
             }
         } else {
@@ -180,6 +181,7 @@ impl handshake::server::Callback for WebsocketHandshakeCallback {
                                     }
                                 }
                                 "policy_changes" => ready_payload_fields.policy_changes = true,
+                                "entitlements" => ready_payload_fields.entitlements = true,
                                 "notification_settings" => {
                                     ready_payload_fields.notification_settings = true
                                 }

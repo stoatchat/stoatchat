@@ -117,6 +117,19 @@ impl State {
             )
         };
 
+        // Find all entitlements the user currently holds (bots own nothing and they will be happy)
+        let entitlements = if user.bot.is_some() || !fields.entitlements {
+            None
+        } else {
+            Some(
+                user.active_entitlements()
+                    .await
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            )
+        };
+
         // Find all relationships to the user.
         let mut user_ids: HashSet<String> = user
             .relations
@@ -342,6 +355,7 @@ impl State {
             channel_unreads,
 
             policy_changes,
+            entitlements,
             notification_settings,
         })
     }

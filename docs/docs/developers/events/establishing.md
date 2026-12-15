@@ -47,6 +47,7 @@ The ready query parameter can be passed multiple times to specify multiple field
 | `user_settings`         | Specify which settings to pre-fetch, specify a setting by setting the value to `user_settings[<setting_name>]`. |
 | `channel_unreads`       | Includes all channel unreads you have.                                                                          |
 | `policy_changes`        | Includes all new policy changes you should be aware of, this is not sent to bots.                               |
+| `entitlements`          | Includes the entitlements you currently hold, such as premium, this is not sent to bots.                        |
 | `notification_settings` | Includes your notification setting overrides. This is not sent to bots. |
 
 The server leaves out `channel_unreads` and `notification_settings` unless you ask for them.

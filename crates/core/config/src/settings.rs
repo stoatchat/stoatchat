@@ -247,6 +247,27 @@ pub struct ApiAuditLogs {
     pub expires_after: u64,
 }
 
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct ApiEntitlements {
+    /// Issuers allowed to set entitlements, mapped to their accepted secrets
+    ///
+    /// More than one secret per issuer allows rotation without downtime.
+    #[serde(default)]
+    pub issuers: HashMap<String, Vec<String>>,
+
+    /// Topic exchange that account lifecycle events are published to
+    ///
+    /// Unset by default, e.g. publish nothing
+    #[serde(default)]
+    pub account_events_exchange: Option<String>,
+
+    /// Entitlement keys (ULIDs) granted to every user without expiry
+    ///
+    /// Empty by default, e.g. grant nothing
+    #[serde(default)]
+    pub grant_to_everyone: Vec<String>,
+}
+
 pub type Ratelimit = (u32, u32);
 
 #[derive(Deserialize, Debug, Clone)]
@@ -274,6 +295,8 @@ pub struct Api {
     pub users: ApiUsers,
     pub audit_logs: ApiAuditLogs,
     pub ratelimits: ApiRatelimits,
+    #[serde(default)]
+    pub entitlements: ApiEntitlements,
 }
 
 #[derive(Deserialize, Debug, Clone)]
