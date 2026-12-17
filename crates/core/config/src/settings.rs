@@ -5,6 +5,7 @@ use std::{collections::HashMap, path::Path, sync::LazyLock};
 use cached::proc_macro::cached;
 use config::{Config, Environment, File, FileFormat};
 use futures_locks::RwLock;
+use revolt_optional_struct::OptionalStruct;
 use serde::Deserialize;
 
 /// Paths to search for configuration
@@ -423,7 +424,9 @@ pub struct GlobalLimits {
     pub all_messages_notifications_max_server_size: usize,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(OptionalStruct, Deserialize, Debug, Clone)]
+#[optional_derive(Deserialize, Debug, Clone, Default)]
+#[optional_name = "PartialFeaturesLimits"]
 pub struct FeaturesLimits {
     pub outgoing_friend_requests: usize,
 
@@ -439,6 +442,62 @@ pub struct FeaturesLimits {
     pub file_upload_size_limit: HashMap<String, usize>,
 }
 
+/// Picks the most generous override value, or `base` when no override sets one
+fn most_generous<T: Copy>(
+    base: T,
+    values: impl Iterator<Item = T>,
+    pick: impl Fn(T, T) -> T,
+) -> T {
+    values.reduce(pick).unwrap_or(base)
+}
+
+impl FeaturesLimits {
+    /// Unset fields keep the base value; set fields take the most generous override
+    pub fn with_overrides(&self, overrides: &[&PartialFeaturesLimits]) -> FeaturesLimits {
+        macro_rules! pick {
+            ($field:ident, $pick:expr) => {
+                most_generous(
+                    self.$field,
+                    overrides.iter().filter_map(|o| o.$field),
+                    $pick,
+                )
+            };
+        }
+
+        let mut file_upload_size_limit = self.file_upload_size_limit.clone();
+        let mut overridden: HashMap<&str, usize> = HashMap::new();
+        for (tag, &size) in overrides
+            .iter()
+            .filter_map(|o| o.file_upload_size_limit.as_ref())
+            .flatten()
+        {
+            overridden
+                .entry(tag)
+                .and_modify(|max| *max = (*max).max(size))
+                .or_insert(size);
+        }
+        for (tag, size) in overridden {
+            file_upload_size_limit.insert(tag.to_string(), size);
+        }
+
+        FeaturesLimits {
+            outgoing_friend_requests: pick!(outgoing_friend_requests, usize::max),
+            bots: pick!(bots, usize::max),
+            message_length: pick!(message_length, usize::max),
+            message_attachments: pick!(message_attachments, usize::max),
+            servers: pick!(servers, usize::max),
+            voice_quality: pick!(voice_quality, u32::max),
+            video: pick!(video, |a, b| a || b),
+            video_resolution: pick!(video_resolution, |a, b| [a[0].max(b[0]), a[1].max(b[1])]),
+            video_aspect_ratio: pick!(video_aspect_ratio, |a, b| [
+                a[0].min(b[0]),
+                a[1].max(b[1])
+            ]),
+            file_upload_size_limit,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct FeaturesLimitsCollection {
     pub global: GlobalLimits,
@@ -446,8 +505,9 @@ pub struct FeaturesLimitsCollection {
     pub new_user: FeaturesLimits,
     pub default: FeaturesLimits,
 
-    #[serde(flatten)]
-    pub roles: HashMap<String, FeaturesLimits>,
+    /// Per-entitlement overrides of `new_user`/`default`, keyed by ULID or slug
+    #[serde(default)]
+    pub entitlement: HashMap<String, PartialFeaturesLimits>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -695,5 +755,125 @@ mod tests {
             .try_deserialize()
             .unwrap();
         assert!(disabled.instagram_embed_proxies.is_empty());
+    }
+
+    fn base_limits() -> super::FeaturesLimits {
+        super::FeaturesLimits {
+            outgoing_friend_requests: 10,
+            bots: 5,
+            message_length: 2000,
+            message_attachments: 5,
+            servers: 100,
+            voice_quality: 16000,
+            video: false,
+            video_resolution: [1280, 720],
+            video_aspect_ratio: [0.3, 2.5],
+            file_upload_size_limit: [("attachments", 20), ("avatars", 4)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn parses_entitlement_limits() {
+        use config::{Config, File, FileFormat};
+        use std::collections::HashMap;
+
+        let limits: HashMap<String, super::PartialFeaturesLimits> = Config::builder()
+            .add_source(File::from_str(
+                r#"
+                [01M4RAYY7V89HXNNNJNN7003CE]
+                message_length = 4000
+
+                [stoat_staff.file_upload_size_limit]
+                attachments = 50
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+
+        let ulid = &limits["01M4RAYY7V89HXNNNJNN7003CE"];
+        assert_eq!(ulid.message_length, Some(4000));
+        assert_eq!(ulid.bots, None);
+        assert!(ulid.file_upload_size_limit.is_none());
+
+        let slug = &limits["stoat_staff"];
+        assert_eq!(slug.message_length, None);
+        assert_eq!(
+            slug.file_upload_size_limit.as_ref().unwrap().get("attachments"),
+            Some(&50)
+        );
+    }
+
+    #[test]
+    fn with_overrides_keeps_unset_fields() {
+        let base = base_limits();
+        let partial = super::PartialFeaturesLimits {
+            message_length: Some(4000),
+            ..Default::default()
+        };
+
+        let limits = base.with_overrides(&[&partial]);
+        assert_eq!(limits.message_length, 4000);
+        assert_eq!(limits.bots, base.bots);
+        assert_eq!(limits.video_resolution, base.video_resolution);
+        assert_eq!(limits.file_upload_size_limit, base.file_upload_size_limit);
+    }
+
+    #[test]
+    fn with_overrides_merges_upload_sizes_per_tag() {
+        let partial = super::PartialFeaturesLimits {
+            file_upload_size_limit: Some([("attachments".to_string(), 50)].into()),
+            ..Default::default()
+        };
+
+        let limits = base_limits().with_overrides(&[&partial]);
+        assert_eq!(limits.file_upload_size_limit["attachments"], 50);
+        assert_eq!(limits.file_upload_size_limit["avatars"], 4);
+    }
+
+    #[test]
+    fn with_overrides_picks_most_generous() {
+        let a = super::PartialFeaturesLimits {
+            bots: Some(8),
+            video: Some(false),
+            video_resolution: Some([1920, 720]),
+            video_aspect_ratio: Some([0.2, 2.0]),
+            file_upload_size_limit: Some([("attachments".to_string(), 50)].into()),
+            ..Default::default()
+        };
+        let b = super::PartialFeaturesLimits {
+            bots: Some(12),
+            video: Some(true),
+            video_resolution: Some([1280, 1080]),
+            video_aspect_ratio: Some([0.4, 3.0]),
+            file_upload_size_limit: Some([("attachments".to_string(), 30)].into()),
+            ..Default::default()
+        };
+
+        for limits in [
+            base_limits().with_overrides(&[&a, &b]),
+            base_limits().with_overrides(&[&b, &a]),
+        ] {
+            assert_eq!(limits.bots, 12);
+            assert!(limits.video);
+            assert_eq!(limits.video_resolution, [1920, 1080]);
+            assert_eq!(limits.video_aspect_ratio, [0.2, 3.0]);
+            assert_eq!(limits.file_upload_size_limit["attachments"], 50);
+        }
+    }
+
+    #[test]
+    fn with_overrides_can_lower_limits() {
+        let partial = super::PartialFeaturesLimits {
+            servers: Some(10),
+            ..Default::default()
+        };
+
+        assert_eq!(base_limits().with_overrides(&[&partial]).servers, 10);
     }
 }

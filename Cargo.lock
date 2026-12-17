@@ -7504,6 +7504,7 @@ dependencies = [
  "log",
  "pretty_env_logger",
  "revolt-result",
+ "revolt_optional_struct",
  "sentry",
  "sentry-anyhow",
  "serde",
