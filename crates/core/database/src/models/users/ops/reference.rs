@@ -153,24 +153,27 @@ impl AbstractUsers for ReferenceDb {
         &self,
         id: &str,
         entitlement: &Entitlement,
-    ) -> Result<Entitlement> {
+    ) -> Result<(Entitlement, Option<User>)> {
         let mut users = self.users.lock().await;
         let user = users.get_mut(id).ok_or_else(|| create_error!(NotFound))?;
-        let entitlements = user.entitlements.get_or_insert_with(Vec::new);
 
-        if let Some(existing) = entitlements
+        if let Some(existing) = user
+            .entitlements
             .iter()
+            .flatten()
             .find(|existing| existing.key == entitlement.key)
             && existing.source == entitlement.source
             && existing.revision >= entitlement.revision
         {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), None));
         }
 
+        let previous = user.clone();
+        let entitlements = user.entitlements.get_or_insert_with(Vec::new);
         entitlements.retain(|existing| existing.key != entitlement.key);
         entitlements.push(entitlement.clone());
 
-        Ok(entitlement.clone())
+        Ok((entitlement.clone(), Some(previous)))
     }
 
     /// Delete a user by their id

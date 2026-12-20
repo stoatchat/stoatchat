@@ -419,6 +419,29 @@ impl User {
             .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
     }
 
+    /// Public badges derived from this user's active entitlements
+    ///
+    /// Bots and the system user do not receive entitlement badges.
+    pub async fn entitlement_badges(&self) -> Vec<v0::EntitlementBadge> {
+        if self.bot.is_some() || self.id == SYSTEM_USER_ID {
+            return Vec::new();
+        }
+
+        let mut badges: Vec<v0::EntitlementBadge> = self
+            .active_entitlements()
+            .await
+            .into_iter()
+            .filter(|entitlement| entitlement.key.has_badge())
+            .map(|entitlement| v0::EntitlementBadge {
+                key: entitlement.key,
+                since: entitlement.since,
+            })
+            .collect();
+
+        badges.sort_by_key(|badge| badge.key.id());
+        badges
+    }
+
     /// Get the relationship with another user
     pub fn relationship_with(&self, user_b: &str) -> RelationshipStatus {
         if self.id == user_b {
@@ -1247,5 +1270,95 @@ mod tests {
 
             assert!(user.profile.as_ref().unwrap().background.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn entitlement_badges_reflect_active_subscription() {
+        use crate::{BotInformation, Entitlement};
+        use iso8601_timestamp::{Duration, Timestamp};
+        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID};
+
+        let now = Timestamp::now_utc();
+        let future = now.checked_add(Duration::days(30)).unwrap();
+        let past = Timestamp::UNIX_EPOCH;
+        let since = now.checked_sub(Duration::days(90)).unwrap();
+
+        let make_user = |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| {
+            User {
+                id,
+                username: "Test".to_string(),
+                discriminator: "0001".to_string(),
+                display_name: None,
+                pronouns: None,
+                avatar: None,
+                relations: None,
+                badges: None,
+                status: None,
+                profile: None,
+                flags: None,
+                privileged: false,
+                bot,
+                ratelimit_overrides: None,
+                suspended_until: None,
+                last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
+                entitlements: Some(entitlements),
+            }
+        };
+
+        let sub = Entitlement {
+            key: EntitlementKey::UpcomingSubscription,
+            expires_at: future,
+            revision: 1,
+            source: "test".to_string(),
+            since,
+            updated_at: now,
+        };
+        let staff = Entitlement {
+            key: EntitlementKey::StoatStaff,
+            expires_at: future,
+            revision: 1,
+            source: "test".to_string(),
+            since,
+            updated_at: now,
+        };
+
+        // Regular user with active UpcomingSubscription and StoatStaff only gets UpcomingSubscription badge
+        let user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![sub.clone(), staff.clone()],
+        );
+        assert_eq!(
+            user.entitlement_badges().await,
+            vec![EntitlementBadge {
+                key: EntitlementKey::UpcomingSubscription,
+                since,
+            }]
+        );
+
+        // Expired subscription yields no badge
+        let expired_user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![Entitlement {
+                expires_at: past,
+                ..sub.clone()
+            }],
+        );
+        assert!(expired_user.entitlement_badges().await.is_empty());
+
+        // Bots do not receive entitlement badges
+        let bot_user = make_user(
+            ulid::Ulid::new().to_string(),
+            Some(BotInformation {
+                owner: ulid::Ulid::new().to_string(),
+            }),
+            vec![sub.clone()],
+        );
+        assert!(bot_user.entitlement_badges().await.is_empty());
+
+        // System user does not receive entitlement badges
+        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub]);
+        assert!(system_user.entitlement_badges().await.is_empty());
     }
 }

@@ -2,7 +2,7 @@ use iso8601_timestamp::Timestamp;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use super::File;
+use super::{EntitlementBadge, File};
 
 #[cfg(feature = "validator")]
 use validator::Validate;
@@ -170,6 +170,12 @@ auto_derived!(
         /// Background visible on user's profile
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub background: Option<File>,
+        /// Public badges derived from the user's active entitlements
+        #[cfg_attr(
+            feature = "serde",
+            serde(skip_serializing_if = "Vec::is_empty", default)
+        )]
+        pub entitlement_badges: Vec<EntitlementBadge>,
     }
 
     /// User badge bitfield
