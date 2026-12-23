@@ -1,6 +1,6 @@
 use revolt_result::Result;
 
-use crate::{Entitlement, FieldsUser, PartialUser, RelationshipStatus, User};
+use crate::{Channel, Entitlement, FieldsUser, MemberCompositeKey, PartialUser, RelationshipStatus, User};
 use crate::{ReferenceDb, Relationship};
 
 use super::AbstractUsers;
@@ -66,18 +66,58 @@ impl AbstractUsers for ReferenceDb {
     }
 
     /// Fetch ids of users that both users are friends with
-    async fn fetch_mutual_user_ids(&self, _user_a: &str, _user_b: &str) -> Result<Vec<String>> {
-        todo!()
+    async fn fetch_mutual_user_ids(&self, user_a: &str, user_b: &str) -> Result<Vec<String>> {
+        let users = self.users.lock().await;
+        Ok(users
+            .values()
+            .filter(|user| {
+                let Some(relations) = &user.relations else {
+                    return false;
+                };
+                let has_a = relations
+                    .iter()
+                    .any(|r| r.id == user_a && r.status == RelationshipStatus::Friend);
+                let has_b = relations
+                    .iter()
+                    .any(|r| r.id == user_b && r.status == RelationshipStatus::Friend);
+                has_a && has_b
+            })
+            .map(|user| user.id.clone())
+            .collect())
     }
 
     /// Fetch ids of channels that both users are in
-    async fn fetch_mutual_channel_ids(&self, _user_a: &str, _user_b: &str) -> Result<Vec<String>> {
-        todo!()
+    async fn fetch_mutual_channel_ids(&self, user_a: &str, user_b: &str) -> Result<Vec<String>> {
+        let channels = self.channels.lock().await;
+        Ok(channels
+            .values()
+            .filter_map(|channel| match channel {
+                Channel::Group { id, recipients, .. }
+                | Channel::DirectMessage { id, recipients, .. }
+                    if recipients.iter().any(|r| r == user_a)
+                        && recipients.iter().any(|r| r == user_b) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     /// Fetch ids of servers that both users share
-    async fn fetch_mutual_server_ids(&self, _user_a: &str, _user_b: &str) -> Result<Vec<String>> {
-        todo!()
+    async fn fetch_mutual_server_ids(&self, user_a: &str, user_b: &str) -> Result<Vec<String>> {
+        let server_members = self.server_members.lock().await;
+        Ok(server_members
+            .keys()
+            .filter(|key| {
+                key.user == user_a
+                    && server_members.contains_key(&MemberCompositeKey {
+                        server: key.server.clone(),
+                        user: user_b.to_string(),
+                    })
+            })
+            .map(|key| key.server.clone())
+            .collect())
     }
 
     /// Update a user by their id given some data

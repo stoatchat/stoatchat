@@ -56,6 +56,9 @@ mod test {
         let (_, session, user) = harness.new_user().await;
         let (_, viewer_session, viewer) = harness.new_user().await;
         let (server, _) = harness.new_server(&user).await;
+        Member::create(&harness.db, &server, &user, None)
+            .await
+            .unwrap();
         Member::create(&harness.db, &server, &viewer, None)
             .await
             .unwrap();
@@ -155,6 +158,9 @@ mod test {
         let (_, session, owner) = harness.new_user().await;
         let (_, bot_user) = harness.new_bot(&owner).await;
         let (server, _) = harness.new_server(&owner).await;
+        Member::create(&harness.db, &server, &owner, None)
+            .await
+            .unwrap();
         Member::create(&harness.db, &server, &bot_user, None)
             .await
             .unwrap();
