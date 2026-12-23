@@ -1,4 +1,5 @@
-use revolt_config::config;
+use revolt_config::{PartialFeaturesLimits, config};
+use revolt_database::entitlement_limits;
 use revolt_result::Result;
 use rocket::serde::json::Json;
 use serde::Serialize;
@@ -72,6 +73,8 @@ pub struct LimitsConfig {
     pub new_user: UserLimits,
     /// Default User Limits
     pub default: UserLimits,
+    /// Entitlements Limits overrides by entitlement id
+    pub entitlements: HashMap<String, UserLimitOverrides>,
 }
 
 /// # Legal links
@@ -158,6 +161,52 @@ impl UserLimits {
     }
 }
 
+/// # User Limit Overrides
+///
+/// Unset fields fall back to `new_user` or `default`; with several entitlements the most generous value wins
+#[derive(Serialize, JsonSchema, Debug)]
+pub struct UserLimitOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_friend_requests: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bots: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_length: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_attachments: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub servers: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_quality: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_resolution: Option<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_aspect_ratio: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_upload_size_limits: Option<HashMap<String, usize>>,
+}
+
+impl UserLimitOverrides {
+    fn from_partial_limits(pl: &PartialFeaturesLimits) -> UserLimitOverrides {
+        UserLimitOverrides {
+            outgoing_friend_requests: pl.outgoing_friend_requests.map(|v| v as i64),
+            bots: pl.bots.map(|v| v as i64),
+            message_length: pl.message_length.map(|v| v as i64),
+            message_attachments: pl.message_attachments.map(|v| v as i64),
+            servers: pl.servers.map(|v| v as i64),
+            voice_quality: pl.voice_quality.map(|v| v as i64),
+            video: pl.video,
+            video_resolution: pl.video_resolution.map(|[w, h]| [w as i64, h as i64]),
+            video_aspect_ratio: pl
+                .video_aspect_ratio
+                .map(|[min, max]| [min as f64, max as f64]),
+            file_upload_size_limits: pl.file_upload_size_limit.clone(),
+        }
+    }
+}
+
 /// # Server Configuration
 #[derive(Serialize, JsonSchema, Debug)]
 pub struct RevoltConfig {
@@ -238,10 +287,21 @@ pub async fn root() -> Result<Json<RevoltConfig>> {
                         .global
                         .restrict_server_creation,
                     new_user_hours: config.features.limits.global.new_user_hours as i64,
-                    max_invite_duration_days: config.features.limits.global.max_invite_duration_days as i64,
+                    max_invite_duration_days: config.features.limits.global.max_invite_duration_days
+                        as i64,
                 },
                 new_user: UserLimits::from_feature_limits(config.features.limits.new_user),
                 default: UserLimits::from_feature_limits(config.features.limits.default),
+                entitlements: entitlement_limits()
+                    .await
+                    .iter()
+                    .map(|(key, limits)| {
+                        (
+                            key.id().to_string(),
+                            UserLimitOverrides::from_partial_limits(limits),
+                        )
+                    })
+                    .collect(),
             },
             legal_links: LegalLinks {
                 terms_of_service: config.features.legal_links.terms_of_service,

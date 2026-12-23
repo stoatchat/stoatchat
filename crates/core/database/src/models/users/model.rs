@@ -1,4 +1,9 @@
-use std::{collections::HashSet, str::FromStr, sync::OnceLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::OnceLock,
+    time::Duration,
+};
 
 use crate::{
     AMQP, Channel, Database, File, Message, RatelimitEvent,
@@ -11,7 +16,7 @@ use iso8601_timestamp::Timestamp;
 use once_cell::sync::Lazy;
 use rand::seq::SliceRandom;
 use regex::{Regex, RegexBuilder};
-use revolt_config::{FeaturesLimits, config};
+use revolt_config::{FeaturesLimits, PartialFeaturesLimits, config};
 use revolt_models::v0::{self, EntitlementKey, SYSTEM_USER_ID, UserBadges, UserFlags};
 use revolt_presence::filter_online;
 use revolt_result::{Result, create_error};
@@ -50,6 +55,60 @@ async fn granted_to_everyone() -> &'static [EntitlementKey] {
         .collect();
 
     GRANTED.get_or_init(|| keys)
+}
+
+/// Resolved `features.limits.entitlement`, cached like [`granted_to_everyone`]
+pub async fn entitlement_limits() -> &'static HashMap<EntitlementKey, PartialFeaturesLimits> {
+    static LIMITS: OnceLock<HashMap<EntitlementKey, PartialFeaturesLimits>> = OnceLock::new();
+    if let Some(limits) = LIMITS.get() {
+        return limits;
+    }
+
+    let config = config().await;
+    let limits = &config.features.limits;
+    let body_limit = limits.global.body_limit_size;
+
+    for (tier, sizes) in [
+        ("new_user", &limits.new_user.file_upload_size_limit),
+        ("default", &limits.default.file_upload_size_limit),
+    ] {
+        for (tag, &size) in sizes {
+            if size > body_limit {
+                log::warn!(
+                    "features.limits.{tier}.file_upload_size_limit.{tag} ({size}) exceeds features.limits.global.body_limit_size ({body_limit})"
+                );
+            }
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    for (name, partial) in &limits.entitlement {
+        let Some(key) = EntitlementKey::ALL
+            .iter()
+            .find(|key| key.id().eq_ignore_ascii_case(name)) // env vars are always lowercase
+            .copied()
+        else {
+            log::warn!("Ignoring unknown entitlement {name} in features.limits.entitlement");
+            continue;
+        };
+
+        for (tag, &size) in partial.file_upload_size_limit.iter().flatten() {
+            if !limits.default.file_upload_size_limit.contains_key(tag) {
+                log::warn!(
+                    "features.limits.entitlement.{name}.file_upload_size_limit.{tag} is not a known upload tag"
+                );
+            }
+            if size > body_limit {
+                log::warn!(
+                    "features.limits.entitlement.{name}.file_upload_size_limit.{tag} ({size}) exceeds features.limits.global.body_limit_size ({body_limit})"
+                );
+            }
+        }
+
+        resolved.insert(key, partial.clone());
+    }
+
+    LIMITS.get_or_init(|| resolved)
 }
 
 auto_derived_partial!(
@@ -340,14 +399,7 @@ impl User {
         };
 
         message
-            .send(
-                db,
-                amqp,
-                Some(model_user),
-                None,
-                &channel,
-                false,
-            )
+            .send(db, amqp, Some(model_user), None, &channel, false)
             .await?;
 
         Ok(message)
@@ -356,7 +408,7 @@ impl User {
     /// Get limits for this user
     pub async fn limits(&self) -> FeaturesLimits {
         let config = config().await;
-        if ulid::Ulid::from_str(&self.id)
+        let base = if ulid::Ulid::from_str(&self.id)
             .expect("`ulid`")
             .datetime()
             .elapsed()
@@ -366,6 +418,23 @@ impl User {
             config.features.limits.new_user
         } else {
             config.features.limits.default
+        };
+
+        let table = entitlement_limits().await;
+        if table.is_empty() {
+            return base;
+        }
+
+        let active = self.active_entitlements().await;
+        let overrides: Vec<&PartialFeaturesLimits> = active
+            .iter()
+            .filter_map(|entitlement| table.get(&entitlement.key))
+            .collect();
+
+        if overrides.is_empty() {
+            base
+        } else {
+            base.with_overrides(&overrides)
         }
     }
 

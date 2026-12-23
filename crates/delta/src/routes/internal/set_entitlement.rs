@@ -216,6 +216,39 @@ mod test {
     }
 
     #[rocket::async_test]
+    async fn entitlement_overrides_limits() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+        let base = user.limits().await;
+
+        harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(in_days(30), 1))
+            .dispatch()
+            .await;
+
+        // Revolt.test.toml sets message_length = 4321 for UpcomingSubscription
+        let user = harness.db.fetch_user(&user.id).await.unwrap();
+        let limits = user.limits().await;
+        assert_eq!(limits.message_length, 4321);
+        assert_eq!(limits.bots, base.bots);
+        assert_eq!(limits.file_upload_size_limit, base.file_upload_size_limit);
+
+        harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(Timestamp::UNIX_EPOCH, 2))
+            .dispatch()
+            .await;
+
+        let user = harness.db.fetch_user(&user.id).await.unwrap();
+        assert_eq!(user.limits().await.message_length, base.message_length);
+    }
+
+    #[rocket::async_test]
     async fn stale_revision_is_ignored() {
         let harness = TestHarness::new().await;
         let (_, _, user) = harness.new_user().await;
