@@ -669,6 +669,52 @@ impl From<Masquerade> for crate::Masquerade {
     }
 }
 
+impl From<crate::NotificationSettingPreference> for NotificationSettingPreference {
+    fn from(value: crate::NotificationSettingPreference) -> Self {
+        match value {
+            crate::NotificationSettingPreference::AllMessages => {
+                NotificationSettingPreference::AllMessages
+            }
+            crate::NotificationSettingPreference::Mentions => NotificationSettingPreference::Mentions,
+            crate::NotificationSettingPreference::None => NotificationSettingPreference::None,
+        }
+    }
+}
+
+impl From<NotificationSettingPreference> for crate::NotificationSettingPreference {
+    fn from(value: NotificationSettingPreference) -> Self {
+        match value {
+            NotificationSettingPreference::AllMessages => {
+                crate::NotificationSettingPreference::AllMessages
+            }
+            NotificationSettingPreference::Mentions => crate::NotificationSettingPreference::Mentions,
+            NotificationSettingPreference::None => crate::NotificationSettingPreference::None,
+        }
+    }
+}
+
+impl From<crate::NotificationSetting> for NotificationSetting {
+    fn from(value: crate::NotificationSetting) -> Self {
+        NotificationSetting {
+            channel: value.channel,
+            server: value.server,
+            user: value.user,
+            preference: value.preference.into(),
+        }
+    }
+}
+
+impl From<NotificationSetting> for crate::NotificationSetting {
+    fn from(value: NotificationSetting) -> Self {
+        crate::NotificationSetting {
+            channel: value.channel,
+            server: value.server,
+            user: value.user,
+            preference: value.preference.into(),
+        }
+    }
+}
+
 impl From<crate::PolicyChange> for PolicyChange {
     fn from(value: crate::PolicyChange) -> Self {
         PolicyChange {
@@ -1283,6 +1329,14 @@ impl crate::User {
         }
     }
 
+    /// Convert user object into user profile model, including dynamic entitlement badges
+    pub async fn into_profile(self) -> UserProfile {
+        let entitlement_badges = self.entitlement_badges().await;
+        let mut profile: UserProfile = self.profile.map(Into::into).unwrap_or_default();
+        profile.entitlement_badges = entitlement_badges;
+        profile
+    }
+
     pub fn as_author_for_system(&self) -> MessageAuthor {
         MessageAuthor::System {
             username: &self.username,
@@ -1310,6 +1364,7 @@ impl From<User> for crate::User {
             ratelimit_overrides: None,
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
+            entitlements: None,
         }
     }
 }
@@ -1396,6 +1451,18 @@ impl From<crate::Relationship> for Relationship {
     }
 }
 
+impl From<crate::Entitlement> for Entitlement {
+    fn from(value: crate::Entitlement) -> Self {
+        Self {
+            key: value.key,
+            expires_at: value.expires_at,
+            revision: value.revision,
+            source: value.source,
+            since: value.since,
+        }
+    }
+}
+
 impl From<crate::Presence> for Presence {
     fn from(value: crate::Presence) -> Self {
         match value {
@@ -1455,6 +1522,7 @@ impl From<crate::UserProfile> for UserProfile {
         UserProfile {
             content: value.content,
             background: value.background.map(|file| file.into()),
+            entitlement_badges: Vec::new(),
         }
     }
 }

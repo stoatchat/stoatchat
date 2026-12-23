@@ -3,13 +3,13 @@ use std::collections::{HashMap, HashSet};
 use futures::future::join_all;
 use redis_kiss::AsyncCommands;
 use revolt_database::{
+    Channel, Database, Member, MemberCompositeKey, Presence, RelationshipStatus,
     events::client::{EventV1, ReadyPayloadFields},
     util::permissions::DatabasePermissionQuery,
-    voice::{get_channel_voice_state, UserVoiceChannel},
-    Channel, Database, Member, MemberCompositeKey, Presence, RelationshipStatus,
+    voice::{UserVoiceChannel, get_channel_voice_state},
 };
 use revolt_models::v0;
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
+use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
 use revolt_presence::filter_online;
 use revolt_result::Result;
 
@@ -112,6 +112,19 @@ impl State {
                     .await?
                     .into_iter()
                     .filter(|policy| policy.created_time > user.last_acknowledged_policy_change)
+                    .map(Into::into)
+                    .collect(),
+            )
+        };
+
+        // Find all entitlements the user currently holds (bots own nothing and they will be happy)
+        let entitlements = if user.bot.is_some() || !fields.entitlements {
+            None
+        } else {
+            Some(
+                user.active_entitlements()
+                    .await
+                    .into_iter()
                     .map(Into::into)
                     .collect(),
             )
@@ -263,6 +276,20 @@ impl State {
             None
         };
 
+        let notification_settings = if fields.notification_settings {
+            let server_ids: Vec<&str> = server_ids.iter().map(String::as_str).collect();
+
+            Some(
+                db.get_notification_settings_for_ready(&user.id, &server_ids)
+                    .await?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
         // Copy data into local state cache.
         self.cache.users = users.iter().cloned().map(|x| (x.id.clone(), x)).collect();
         self.cache
@@ -328,6 +355,8 @@ impl State {
             channel_unreads,
 
             policy_changes,
+            entitlements,
+            notification_settings,
         })
     }
 
@@ -461,43 +490,74 @@ impl State {
         match event {
             EventV1::ChannelCreate(channel) => {
                 let id = channel.id().to_string();
-                self.insert_subscription(id.clone()).await;
-                self.cache.channels.insert(id, channel.clone().into());
+                if self
+                    .cache
+                    .can_view_channel(db, &channel.clone().into())
+                    .await
+                {
+                    self.insert_subscription(id.clone()).await;
+                    self.cache.channels.insert(id, channel.clone().into());
+                } else {
+                    return false;
+                }
             }
             EventV1::ChannelUpdate {
                 id, data, clear, ..
             } => {
-                let could_view: bool = if let Some(channel) = self.cache.channels.get(id) {
-                    self.cache.can_view_channel(db, channel).await
-                } else {
-                    false
-                };
-
                 if let Some(channel) = self.cache.channels.get_mut(id) {
+                    let before = channel.clone();
                     for field in clear {
                         channel.remove_field(&field.clone().into());
                     }
 
                     channel.apply_options(data.clone().into());
-                }
+                    let after = channel.clone();
 
-                if !self.cache.channels.contains_key(id) {
-                    if let Ok(channel) = db.fetch_channel(id).await {
-                        self.cache.channels.insert(id.clone(), channel);
-                    }
-                }
+                    let could_view = self.cache.can_view_channel(db, &before).await;
+                    let can_view = self.cache.can_view_channel(db, &after).await;
 
-                if let Some(channel) = self.cache.channels.get(id) {
-                    let can_view = self.cache.can_view_channel(db, channel).await;
-                    if could_view != can_view {
-                        if can_view {
-                            queue_add = Some(id.clone());
-                            *event = EventV1::ChannelCreate(channel.clone().into());
-                        } else {
+                    match (could_view, can_view) {
+                        (true, true) => {}
+                        // Lost access
+                        (true, false) => {
                             queue_remove = Some(id.clone());
+                            self.cache.channels.remove(id);
                             *event = EventV1::ChannelDelete { id: id.clone() };
                         }
+                        // Gained access
+                        (false, true) => {
+                            queue_add = Some(id.clone());
+                            *event = EventV1::ChannelCreate(after.into());
+                        }
+                        // Hidden before and after
+                        (false, false) => {
+                            self.cache.channels.remove(id);
+                            return false;
+                        }
                     }
+                } else {
+                    let touches_permissions = data.role_permissions.is_some()
+                        || data.default_permissions.is_some()
+                        || clear
+                            .iter()
+                            .any(|f| matches!(f, v0::FieldsChannel::DefaultPermissions));
+
+                    // Skip db query if the update isn't permissions related
+                    if !touches_permissions {
+                        return false;
+                    }
+
+                    let Ok(channel) = db.fetch_channel(id).await else {
+                        return false;
+                    };
+
+                    if !self.cache.can_view_channel(db, &channel).await {
+                        return false;
+                    }
+
+                    queue_add = Some(id.clone());
+                    self.cache.channels.insert(id.clone(), channel.clone());
+                    *event = EventV1::ChannelCreate(channel.into());
                 }
             }
             EventV1::ChannelDelete { id } => {

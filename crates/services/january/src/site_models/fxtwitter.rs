@@ -5,9 +5,9 @@ use serde::Deserialize;
 pub struct FxTwitterStatusFacets {
     pub r#type: String,
     pub indices: (usize, usize),
-    display: String,
-    original: String,
-    replacement: String,
+    display: Option<String>,
+    original: Option<String>,
+    replacement: Option<String>,
 }
 
 #[allow(unused)]
@@ -105,7 +105,7 @@ pub struct FxTwitterMediaVideoElement {
     pub thumbnail_url: String,
     pub width: usize,
     pub height: usize,
-    pub duration: usize,
+    pub duration: f64,
     pub format: String,
     pub formats: Vec<FxTwitterMediaVideoElementFormat>,
 }

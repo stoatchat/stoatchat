@@ -1,19 +1,19 @@
 use std::time::Duration;
 
-use redis_kiss::{get_connection, redis, AsyncCommands};
+use redis_kiss::{AsyncCommands, get_connection, redis};
 use revolt_database::events::client::EventV1;
 use revolt_database::util::permissions::DatabasePermissionQuery;
+use revolt_database::{AMQP, Channel, Interactions, Message};
 use revolt_database::{
-    util::idempotency::IdempotencyKey, util::reference::Reference, Database, User,
+    Database, User, util::idempotency::IdempotencyKey, util::reference::Reference,
 };
-use revolt_database::{Channel, Interactions, Message, AMQP};
 use revolt_models::v0;
 use revolt_models::v0::ChannelSlowmode;
 use revolt_permissions::PermissionQuery;
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-use revolt_result::{create_error, Result};
-use rocket::serde::json::Json;
+use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
+use revolt_result::{Result, create_error};
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Send Message
@@ -173,23 +173,31 @@ pub async fn message_send(
         .as_ref()
         .map(|member| member.clone().into_owned().into());
 
-    Ok(Json(
-        Message::create_from_api(
-            db,
-            Some(amqp),
-            channel,
-            data,
-            v0::MessageAuthor::User(&author),
-            Some(model_user.clone()),
-            model_member.clone(),
-            user.limits().await,
-            idempotency,
-            permissions.has_channel_permission(ChannelPermission::SendEmbeds),
-            allow_mentions,
-        )
-        .await?
-        .into_model(Some(model_user), model_member),
-    ))
+    let auto_ack = data.auto_ack;
+    let channel_id = channel.id().to_string();
+
+    let message = Message::create_from_api(
+        db,
+        amqp,
+        channel,
+        data,
+        v0::MessageAuthor::User(&author),
+        Some(model_user.clone()),
+        model_member.clone(),
+        user.limits().await,
+        idempotency,
+        permissions.has_channel_permission(ChannelPermission::SendEmbeds),
+        allow_mentions,
+    )
+    .await?;
+
+    if auto_ack {
+        _ = amqp
+            .ack_notification_message(user.id, channel_id, message.id.clone())
+            .await;
+    }
+
+    Ok(Json(message.into_model(Some(model_user), model_member)))
 }
 
 #[cfg(test)]
@@ -198,9 +206,9 @@ mod test {
 
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::{
-        util::{idempotency::IdempotencyKey, reference::Reference},
         Channel, File, Member, Message, MessageFlagsValue, Metadata, PartialChannel, PartialMember,
         Role, Server, Session, User,
+        util::{idempotency::IdempotencyKey, reference::Reference},
     };
     use revolt_models::v0::{self, DataCreateServerChannel, MessageFlags};
     use revolt_permissions::{ChannelPermission, OverrideField};
@@ -289,7 +297,7 @@ mod test {
         // Second user is not part of the server
         let message = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             locked_channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("<@{}>", second_user.id)),
@@ -301,6 +309,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -330,7 +339,7 @@ mod test {
         // Second user cannot see the channel
         let message = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             locked_channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("<@{}>", second_user.id)),
@@ -342,6 +351,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -380,7 +390,7 @@ mod test {
         // This time the mention SHOULD go through
         let message = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             locked_channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("<@{}>", second_user.id)),
@@ -392,6 +402,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -423,7 +434,7 @@ mod test {
         // Should succeed
         let message_with_reply = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Message with reply".to_string()),
@@ -439,6 +450,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -475,7 +487,7 @@ mod test {
         // Should send the message without a reply
         let message_with_missing_reply = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Message with missing reply".to_string()),
@@ -491,6 +503,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -513,7 +526,7 @@ mod test {
         // Should fail to send the message
         Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Message with missing reply".to_string()),
@@ -529,6 +542,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -545,7 +559,7 @@ mod test {
         // Should fail to send the message
         Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Message with missing reply".to_string()),
@@ -561,6 +575,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
@@ -600,7 +615,7 @@ mod test {
         // Should fail
         let bad_message_with_mentions = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("Mentioning @everyone and role <%{}>", &role.id)),
@@ -612,6 +627,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(
                 &other_user
@@ -646,7 +662,7 @@ mod test {
         // Should be undetected and therefor pass
         let message_with_codeblock = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("Mentioning `@everyone` and role `<%{}>`", &role.id)),
@@ -658,6 +674,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(
                 &other_user
@@ -717,7 +734,7 @@ mod test {
         // Should succeed
         let message_with_mentions = Message::create_from_api(
             &harness.db,
-            Some(&harness.amqp),
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some(format!("Mentioning @everyone and role <%{}>", &role.id)),
@@ -729,6 +746,7 @@ mod test {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(
                 &other_user
@@ -831,31 +849,33 @@ mod test {
 
     #[rocket::async_test]
     async fn send_content_external_emoji() {
-        assert_external_emoji_gated("content", |id| json!({ "content": format!(":{id}:") }))
-            .await;
+        assert_external_emoji_gated("content", |id| json!({ "content": format!(":{id}:") })).await;
     }
 
     #[rocket::async_test]
     async fn send_embed_description_external_emoji() {
-        assert_external_emoji_gated("embed description", |id| {
-            json!({ "embeds": [{ "description": format!(":{id}:") }] })
-        })
+        assert_external_emoji_gated(
+            "embed description",
+            |id| json!({ "embeds": [{ "description": format!(":{id}:") }] }),
+        )
         .await;
     }
 
     #[rocket::async_test]
     async fn send_embed_title_external_emoji() {
-        assert_external_emoji_gated("embed title", |id| {
-            json!({ "embeds": [{ "title": format!(":{id}:") }] })
-        })
+        assert_external_emoji_gated(
+            "embed title",
+            |id| json!({ "embeds": [{ "title": format!(":{id}:") }] }),
+        )
         .await;
     }
 
     #[rocket::async_test]
     async fn send_interactions_reactions_external_emoji() {
-        assert_external_emoji_gated("interactions.reactions", |id| {
-            json!({ "content": "react", "interactions": { "reactions": [id] } })
-        })
+        assert_external_emoji_gated(
+            "interactions.reactions",
+            |id| json!({ "content": "react", "interactions": { "reactions": [id] } }),
+        )
         .await;
     }
 

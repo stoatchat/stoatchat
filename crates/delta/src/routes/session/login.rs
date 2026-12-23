@@ -172,10 +172,11 @@ mod tests {
     #[rocket::async_test]
     async fn success() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("validemail.com");
 
         let account = Account::new(
             &harness.db,
-            "example@validemail.com".into(),
+            email.clone(),
             "password_insecure".into(),
             false,
         )
@@ -190,7 +191,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "EXAMPLE@validemail.com",
+                    "email": email.to_uppercase(),
                     "password": "password_insecure"
                 })
                 .to_string(),
@@ -364,12 +365,13 @@ mod tests {
     #[rocket::async_test]
     async fn fail_invalid_user() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("validemail.com");
 
         let res = harness
             .client
             .post("/auth/session/login")
             .json(&json!({
-                "email": "example@validemail.com",
+                "email": &email,
                 "password": "password_insecure"
             }))
             .dispatch()
@@ -385,10 +387,11 @@ mod tests {
     #[rocket::async_test]
     async fn fail_disabled_account() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("validemail.com");
 
         let mut account = Account::new(
             &harness.db,
-            "example@validemail.com".into(),
+            email.clone(),
             "password_insecure".into(),
             false,
         )
@@ -404,7 +407,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "password_insecure"
                 })
                 .to_string(),
@@ -422,10 +425,11 @@ mod tests {
     #[rocket::async_test]
     async fn fail_unverified_account() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("validemail.com");
 
         let mut account = Account::new(
             &harness.db,
-            "example@validemail.com".into(),
+            email.clone(),
             "password_insecure".into(),
             false,
         )
@@ -445,7 +449,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "password_insecure"
                 })
                 .to_string(),
@@ -463,10 +467,11 @@ mod tests {
     #[rocket::async_test]
     async fn fail_locked_account() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("validemail.com");
 
         let mut account = Account::new(
             &harness.db,
-            "example@validemail.com".into(),
+            email.clone(),
             "password_insecure".into(),
             false,
         )
@@ -482,7 +487,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "wrong_password"
                 })
                 .to_string(),
@@ -503,7 +508,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "wrong_password"
                 })
                 .to_string(),
@@ -524,7 +529,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "wrong_password"
                 })
                 .to_string(),
@@ -545,7 +550,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "password_insecure"
                 })
                 .to_string(),
@@ -573,7 +578,7 @@ mod tests {
             .header(ContentType::JSON)
             .body(
                 json!({
-                    "email": "example@validemail.com",
+                    "email": &email,
                     "password": "password_insecure"
                 })
                 .to_string(),

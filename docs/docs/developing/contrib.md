@@ -23,7 +23,30 @@ All PR titles must use use [Conventional Commit style](https://www.conventionalc
 
 ### Use of generative AI
 
-Please do not open PRs generated with LLMs.
+Stoat does not endorse nor prohibit generative AI usage. AI is a tool, and we understand that developers may choose to use it. 
+That being said, our team’s time is valuable and finite. We would prefer usage be disclosed and guidelines put in place instead of attempted to be hidden from us.
+As such, we have limitations in place on where we allow AI, and requirements on what you as the developer are responsible for.
+
+##### Developer Expectations
+
+* When using generative AI, keep in mind that you as the developer are still responsible for the code you submit. We expect you to fully understand what you are submitting and be able to explain specifics when asked, without needing to ask your LLM.
+* Our code quality standards are the same, regardless of AI usage. We expect you to adhere to our code styles either way.
+* AI usage must be disclosed.
+* Do not “shotgun blast” us with PRs. 1-2 PRs at a time is reasonable, 8 is not. We value quality PRs, not quantity of PRs.
+
+##### Where we don’t allow AI
+
+* Fully autonomous PRs. Agents are not permitted to open PRs on their own, a human must be responsible for any and all PRs opened against our project.
+* Bug reports/Feature requests
+* Pull Request descriptions
+* GitHub comments (anywhere across our org).
+* Security disclosure report descriptions
+
+Using AI to translate your words into English is acceptable, but having AI editorialize your words is not. We want to discuss with people, not robots.
+
+##### Failure to follow these rules
+
+If you fail to follow these rules, we reserve the right to close your issue/PR without notice or reason. Repeat offenders risk being banned from our github org.
 
 ## What can I help with?
 

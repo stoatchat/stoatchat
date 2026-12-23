@@ -11,7 +11,7 @@ use rocket::{FromForm, FromFormField};
 
 use iso8601_timestamp::Timestamp;
 
-use super::{Channel, Embed, File, Member, MessageWebhook, RE_COLOUR, User, Webhook};
+use super::{Channel, Embed, File, Member, MessageWebhook, RE_COLOUR, User, Webhook, SYSTEM_USER_ID};
 
 auto_derived_partial!(
     /// Message
@@ -293,6 +293,10 @@ auto_derived!(
         ///
         /// https://docs.rs/revolt-models/latest/revolt_models/v0/enum.MessageFlags.html
         pub flags: Option<u32>,
+
+        /// Should this message be auto-acked. Defaults to false
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub auto_ack: bool,
     }
 
     /// Options for querying messages
@@ -430,7 +434,7 @@ impl MessageAuthor<'_> {
         match self {
             MessageAuthor::User(user) => &user.id,
             MessageAuthor::Webhook(webhook) => &webhook.id,
-            MessageAuthor::System { .. } => "00000000000000000000000000",
+            MessageAuthor::System { .. } => SYSTEM_USER_ID,
         }
     }
 

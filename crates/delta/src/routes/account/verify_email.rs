@@ -1,7 +1,9 @@
 //! Verify an account
 //! POST /verify/<code>
 use rocket::{serde::json::Json, State};
-use revolt_database::{Database, EmailVerification, MFATicket, util::email::normalise_email};
+use revolt_database::{
+    Database, EmailVerification, MFATicket, publish_account_event, util::email::normalise_email,
+};
 use revolt_result::Result;
 use revolt_models::v0;
 
@@ -20,7 +22,13 @@ pub async fn verify_email(
         .await?;
 
     // Update account email
-    let response = if let EmailVerification::Moving { new_email, .. } = &account.verification {
+    let moved_to = if let EmailVerification::Moving { new_email, .. } = &account.verification {
+        Some(new_email.clone())
+    } else {
+        None
+    };
+
+    let response = if let Some(new_email) = &moved_to {
         account.email = new_email.clone();
         account.email_normalised = normalise_email(new_email.clone());
         v0::ResponseVerify::NoTicket
@@ -36,6 +44,15 @@ pub async fn verify_email(
 
     // Save to database
     account.save(db).await?;
+
+    if let Some(email) = moved_to {
+        publish_account_event(v0::AccountEvent::EmailChanged {
+            user_id: account.id.clone(),
+            email,
+        })
+        .await;
+    }
+
     Ok(Json(response))
 }
 

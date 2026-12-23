@@ -6,12 +6,13 @@ use revolt_result::Result;
 use serde_json::json;
 
 use crate::{
+    Database, MFATicket, Session,
+    amqp::publish_account_event,
     events::client::EventV1,
     util::{
         email::{email_templates, normalise_email, send_email},
         password::hash_password,
     },
-    Database, MFATicket, Session,
 };
 use revolt_models::v0;
 
@@ -440,7 +441,16 @@ impl Account {
             };
         } else {
             self.email_normalised = normalise_email(new_email.clone());
-            self.email = new_email;
+            self.email = new_email.clone();
+            self.save(db).await?;
+
+            publish_account_event(v0::AccountEvent::EmailChanged {
+                user_id: self.id.clone(),
+                email: new_email,
+            })
+            .await;
+
+            return Ok(());
         }
 
         self.save(db).await
@@ -646,18 +656,32 @@ impl Account {
     pub async fn disable(&mut self, db: &Database) -> Result<()> {
         self.disabled = true;
         self.delete_all_sessions(db, None).await?;
-        self.save(db).await
+        self.save(db).await?;
+
+        publish_account_event(v0::AccountEvent::Disabled {
+            user_id: self.id.clone(),
+        })
+        .await;
+
+        Ok(())
     }
 
     /// Schedule an account for deletion
     pub async fn schedule_deletion(&mut self, db: &Database) -> Result<()> {
-        self.deletion = Some(DeletionInfo::Scheduled {
-            after: Timestamp::now_utc()
-                .checked_add(Duration::weeks(1))
-                .unwrap(),
-        });
+        let after = Timestamp::now_utc()
+            .checked_add(Duration::weeks(1))
+            .unwrap();
+        self.deletion = Some(DeletionInfo::Scheduled { after });
 
-        self.disable(db).await
+        self.disable(db).await?;
+
+        publish_account_event(v0::AccountEvent::DeletionScheduled {
+            user_id: self.id.clone(),
+            after,
+        })
+        .await;
+
+        Ok(())
     }
 
     /// Removes all information from the account and marks it as fully deleted
@@ -667,6 +691,11 @@ impl Account {
         self.deletion = Some(DeletionInfo::Deleted);
 
         self.save(db).await?;
+
+        publish_account_event(v0::AccountEvent::Deleted {
+            user_id: self.id.clone(),
+        })
+        .await;
 
         Ok(())
     }
