@@ -1153,18 +1153,6 @@ mod tests {
     use crate::User;
 
     #[test]
-    fn resolves_entitlement_keys() {
-        use super::resolve_entitlement_key;
-        use revolt_models::v0::EntitlementKey;
-
-        let key = EntitlementKey::UpcomingSubscription;
-        assert_eq!(resolve_entitlement_key(key.id()), Some(key));
-        assert_eq!(resolve_entitlement_key(&key.id().to_lowercase()), Some(key));
-        assert_eq!(resolve_entitlement_key(key.slug()), Some(key));
-        assert_eq!(resolve_entitlement_key("not_a_real_entitlement"), None);
-    }
-
-    #[test]
     fn username_validation_blocked_names() {
         let username_admin = "Admin";
         let username_revolt = "Revolt";

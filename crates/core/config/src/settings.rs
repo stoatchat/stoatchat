@@ -505,7 +505,7 @@ pub struct FeaturesLimitsCollection {
     pub new_user: FeaturesLimits,
     pub default: FeaturesLimits,
 
-    /// Per-entitlement overrides of `new_user`/`default`, keyed by ULID or slug
+    /// Per-entitlement overrides of `new_user`/`default`, keyed by entitlement ULID
     #[serde(default)]
     pub entitlement: HashMap<String, PartialFeaturesLimits>,
 }
@@ -786,7 +786,7 @@ mod tests {
                 [01M4RAYY7V89HXNNNJNN7003CE]
                 message_length = 4000
 
-                [stoat_staff.file_upload_size_limit]
+                [01M9VFJ37S00000000000ST0AT.file_upload_size_limit]
                 attachments = 50
                 "#,
                 FileFormat::Toml,
@@ -796,15 +796,15 @@ mod tests {
             .try_deserialize()
             .unwrap();
 
-        let ulid = &limits["01M4RAYY7V89HXNNNJNN7003CE"];
-        assert_eq!(ulid.message_length, Some(4000));
-        assert_eq!(ulid.bots, None);
-        assert!(ulid.file_upload_size_limit.is_none());
+        let message_only = &limits["01M4RAYY7V89HXNNNJNN7003CE"];
+        assert_eq!(message_only.message_length, Some(4000));
+        assert_eq!(message_only.bots, None);
+        assert!(message_only.file_upload_size_limit.is_none());
 
-        let slug = &limits["stoat_staff"];
-        assert_eq!(slug.message_length, None);
+        let uploads_only = &limits["01M9VFJ37S00000000000ST0AT"];
+        assert_eq!(uploads_only.message_length, None);
         assert_eq!(
-            slug.file_upload_size_limit.as_ref().unwrap().get("attachments"),
+            uploads_only.file_upload_size_limit.as_ref().unwrap().get("attachments"),
             Some(&50)
         );
     }

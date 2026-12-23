@@ -387,14 +387,14 @@ icons = 2_500_000
 banners = 6_000_000
 emojis = 500_000
 
-# Limits for entitlement holders, keyed by entitlement ULID or slug.
+# Limits for entitlement holders, keyed by entitlement ULID.
 # Missing fields fall back to new_user or default, by account age.
 # A user with several entitlements gets the most generous value.
 #
-# [features.limits.entitlement.upcoming_subscription]
+# [features.limits.entitlement.01M4RAYY7V89HXNNNJNN7003CE]
 # message_length = 4000
 #
-# [features.limits.entitlement.upcoming_subscription.file_upload_size_limit]
+# [features.limits.entitlement.01M4RAYY7V89HXNNNJNN7003CE.file_upload_size_limit]
 # attachments = 50_000_000
 # backgrounds = 12_000_000
 
