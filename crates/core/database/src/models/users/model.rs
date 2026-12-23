@@ -58,7 +58,7 @@ async fn granted_to_everyone() -> &'static [EntitlementKey] {
 }
 
 /// Resolved `features.limits.entitlement`, cached like [`granted_to_everyone`]
-async fn entitlement_limits() -> &'static HashMap<EntitlementKey, PartialFeaturesLimits> {
+pub async fn entitlement_limits() -> &'static HashMap<EntitlementKey, PartialFeaturesLimits> {
     static LIMITS: OnceLock<HashMap<EntitlementKey, PartialFeaturesLimits>> = OnceLock::new();
     if let Some(limits) = LIMITS.get() {
         return limits;
