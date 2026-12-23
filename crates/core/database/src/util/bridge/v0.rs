@@ -1311,6 +1311,14 @@ impl crate::User {
         }
     }
 
+    /// Convert user object into user profile model, including dynamic entitlement badges
+    pub async fn into_profile(self) -> UserProfile {
+        let entitlement_badges = self.entitlement_badges().await;
+        let mut profile: UserProfile = self.profile.map(Into::into).unwrap_or_default();
+        profile.entitlement_badges = entitlement_badges;
+        profile
+    }
+
     pub fn as_author_for_system(&self) -> MessageAuthor {
         MessageAuthor::System {
             username: &self.username,
@@ -1496,6 +1504,7 @@ impl From<crate::UserProfile> for UserProfile {
         UserProfile {
             content: value.content,
             background: value.background.map(|file| file.into()),
+            entitlement_badges: Vec::new(),
         }
     }
 }
