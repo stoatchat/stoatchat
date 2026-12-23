@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::time::SystemTime;
 use std::{collections::HashSet, hash::RandomState};
 use ulid::Ulid;
+use unicode_segmentation::UnicodeSegmentation;
 use validator::Validate;
 
 use crate::{
@@ -1015,24 +1016,30 @@ impl Message {
         db.add_reaction(&self.id, emoji, &user.id).await
     }
 
-    /// Validate the sum of content of a message is under threshold
+    /// Validate the sum of content of a message is under threshold.
+    ///
+    /// This checks the graphemes of the contents,
+    /// but also limits the chars to 1.2x the max_length (to prevent zalgo spam)
     pub fn validate_sum(
         content: &Option<String>,
         embeds: &[SendableEmbed],
         max_length: usize,
     ) -> Result<()> {
         let mut running_total = 0;
+        let mut running_chars_total = 0;
         if let Some(content) = content {
-            running_total += content.len();
+            running_chars_total += content.chars().count();
+            running_total += content.graphemes(true).count();
         }
 
         for embed in embeds {
             if let Some(desc) = &embed.description {
-                running_total += desc.len();
+                running_chars_total += desc.chars().count();
+                running_total += desc.graphemes(true).count();
             }
         }
 
-        if running_total <= max_length {
+        if running_total <= max_length && running_chars_total as f64 <= (max_length as f64 * 1.2) {
             Ok(())
         } else {
             Err(create_error!(PayloadTooLarge))
