@@ -1025,6 +1025,26 @@ impl Message {
         embeds: &[SendableEmbed],
         max_length: usize,
     ) -> Result<()> {
+        let mut byte_total = 0;
+        // Calculating graphemes can be quite slow, so we do a sanity check of the byte count beforehand.
+        // It quickly accepts most ASCII messages and rejects anything that wouldn't fall within the limits with grapheme calculations
+
+        if let Some(content) = content {
+            byte_total += content.len();
+        }
+
+        for embed in embeds {
+            if let Some(desc) = &embed.description {
+                byte_total += desc.len()
+            }
+        }
+
+        if byte_total <= max_length {
+            return Ok(());
+        } else if byte_total as f64 > 1.2 * 4 as f64 * max_length as f64 {
+            return Err(create_error!(PayloadTooLarge));
+        }
+
         let mut running_total = 0;
         let mut running_chars_total = 0;
         if let Some(content) = content {
