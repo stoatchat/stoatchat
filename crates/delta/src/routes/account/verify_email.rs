@@ -1,6 +1,9 @@
 //! Verify an account
 //! POST /verify/<code>
-use revolt_database::{AMQP, Database, EmailVerification, MFATicket, util::email::normalise_email};
+use revolt_database::{
+    AMQP, Database, EmailVerification, MFATicket, publish_account_event,
+    util::email::normalise_email,
+};
 use revolt_models::v0;
 use revolt_result::Result;
 use rocket::{State, serde::json::Json};
@@ -41,19 +44,25 @@ pub async fn verify_email(
     // Save to database
     account.save(db).await?;
 
-    if let Some(old_email) = old_email
-        && let Ok(user) = db.fetch_user(&account.id).await
-    {
-        _ = user
-            .send_system_notice(
-                db,
-                amqp,
-                revolt_database::SystemNotice::EmailChanged {
-                    from: old_email,
-                    to: account.email.clone(),
-                },
-            )
-            .await;
+    if let Some(old_email) = old_email {
+        publish_account_event(v0::AccountEvent::EmailChanged {
+            user_id: account.id.clone(),
+            email: account.email.clone(),
+        })
+        .await;
+
+        if let Ok(user) = db.fetch_user(&account.id).await {
+            _ = user
+                .send_system_notice(
+                    db,
+                    amqp,
+                    revolt_database::SystemNotice::EmailChanged {
+                        from: old_email,
+                        to: account.email.clone(),
+                    },
+                )
+                .await;
+        }
     }
 
     Ok(Json(response))

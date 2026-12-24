@@ -1,20 +1,22 @@
 use std::{
-    collections::HashSet,
+    borrow::Cow,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
-use crate::{SystemNotice, User};
-use crate::events::{client::EventV1, rabbit::*};
+use crate::{
+    Channel as RevoltChannel,
+    events::{client::EventV1, rabbit::*},
+};
+use crate::{Message, SystemNotice, User};
 use lapin::{
-    BasicProperties, Channel, Connection, ConnectionProperties, Error as AMQPError,
-    options::BasicPublishOptions,
+    BasicProperties, Channel, Connection, ConnectionProperties, Error as AMQPError, ExchangeKind,
+    options::{BasicPublishOptions, ExchangeDeclareOptions},
     protocol::basic::AMQPProperties,
     types::{AMQPValue, FieldTable},
 };
 use revolt_config::config;
-use revolt_models::v0::PushNotification;
-use revolt_presence::filter_online;
+use revolt_models::v0::{AccountEvent, PushNotification};
 use revolt_result::Result;
 
 use serde_json::to_string;
@@ -39,6 +41,20 @@ pub fn amqp_connection_properties() -> ConnectionProperties {
         .enable_auto_recover()
 }
 
+/// Publish an account lifecycle event without failing the caller.
+///
+/// Worst case, this gets reconciled, so all we need to do is log for our
+/// information but not necessarily fail the operation.
+pub async fn publish_account_event(event: AccountEvent) {
+    if let Err(error) = get_amqp().account_event(&event).await {
+        log::error!(
+            "Failed to publish {} for {}: {error:?}",
+            event.routing_key(),
+            event.user_id()
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct AMQP {
     friend_request_accepted: Arc<Channel>,
@@ -51,6 +67,7 @@ pub struct AMQP {
     system_notice: Arc<Channel>,
     process_ack: Arc<Channel>,
     publish_event: Arc<Channel>,
+    account_event: Arc<Channel>,
     #[allow(unused)]
     connection: Arc<Connection>,
 }
@@ -68,8 +85,27 @@ impl AMQP {
             system_notice: Self::create_channel(&connection).await,
             process_ack: Self::create_channel(&connection).await,
             publish_event: Self::create_channel(&connection).await,
+            account_event: Self::create_channel(&connection).await,
             connection,
         };
+
+        // Publishing to a missing exchange closes the channel, so make sure
+        // the account events exchange exists before anything is sent to it
+        let config = config().await;
+        if let Some(exchange) = &config.api.entitlements.account_events_exchange {
+            this.account_event
+                .exchange_declare(
+                    exchange.clone().into(),
+                    ExchangeKind::Topic,
+                    ExchangeDeclareOptions {
+                        durable: true,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await
+                .expect("Failed to declare account events exchange");
+        }
 
         let _ = AMQP_INSTANCE.set(this.clone());
 
@@ -219,23 +255,14 @@ impl AMQP {
 
     pub async fn message_sent(
         &self,
-        recipients: Vec<String>,
-        payload: PushNotification,
+        message: &Message,
+        channel: &RevoltChannel,
     ) -> Result<(), AMQPError> {
-        if recipients.is_empty() {
-            return Ok(());
-        }
-
         let config = revolt_config::config().await;
 
-        let online_ids = filter_online(&recipients).await;
-        let recipients = (&recipients.into_iter().collect::<HashSet<String>>() - &online_ids)
-            .into_iter()
-            .collect::<Vec<String>>();
-
         let payload = MessageSentPayload {
-            notification: payload,
-            users: recipients,
+            message: Cow::Borrowed(message),
+            channel: Cow::Borrowed(channel),
         };
         let payload = to_string(&payload).unwrap();
 
@@ -447,6 +474,34 @@ impl AMQP {
             .basic_publish(
                 config.rabbit.default_exchange.clone().into(),
                 config.rabbit.queues.acks.into(),
+                BasicPublishOptions::default(),
+                payload.as_bytes(),
+                AMQPProperties::default()
+                    .with_content_type("application/json".into())
+                    .with_delivery_mode(2),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// Publish an account lifecycle event, iff exchange is configured
+    pub async fn account_event(&self, event: &AccountEvent) -> Result<(), AMQPError> {
+        let config = config().await;
+        let Some(exchange) = &config.api.entitlements.account_events_exchange else {
+            return Ok(());
+        };
+
+        let payload = to_string(event).unwrap();
+        debug!(
+            "Sending account event on exchange {exchange}, routing key {}: {payload}",
+            event.routing_key()
+        );
+
+        self.account_event
+            .basic_publish(
+                exchange.clone().into(),
+                event.routing_key().into(),
                 BasicPublishOptions::default(),
                 payload.as_bytes(),
                 AMQPProperties::default()
