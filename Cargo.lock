@@ -8013,6 +8013,7 @@ dependencies = [
  "log",
  "pretty_env_logger",
  "revolt-result",
+ "revolt_optional_struct",
  "sentry",
  "sentry-anyhow",
  "serde",
@@ -8027,7 +8028,6 @@ dependencies = [
  "futures-lite",
  "iso8601-timestamp",
  "lapin",
- "log",
  "redis-kiss",
  "revolt-config",
  "revolt-database",
@@ -8037,7 +8037,9 @@ dependencies = [
  "revolt_optional_struct",
  "serde",
  "serde_json",
+ "stoat-otel",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -8142,6 +8144,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "ulid",
  "url",
@@ -8161,6 +8164,7 @@ dependencies = [
  "aws-sdk-s3",
  "base64 0.21.7",
  "ffprobe",
+ "gif 0.14.2",
  "image",
  "imagesize",
  "jxl-oxide",
@@ -8296,8 +8300,7 @@ dependencies = [
  "isahc",
  "iso8601-timestamp",
  "lapin",
- "log",
- "pretty_env_logger",
+ "opentelemetry",
  "redis-kiss",
  "regex",
  "revolt-config",
@@ -8310,7 +8313,10 @@ dependencies = [
  "revolt_optional_struct",
  "serde",
  "serde_json",
+ "stoat-otel",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
  "ulid",
  "web-push",
 ]
@@ -9893,6 +9899,7 @@ name = "stoat-otel"
 version = "0.16.0"
 dependencies = [
  "axum",
+ "lapin",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",

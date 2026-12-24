@@ -2,9 +2,9 @@
 mod mongodb;
 mod reference;
 
-
-use rand::Rng;
 use revolt_config::config;
+
+pub const SHARED_TEST_DATABASE: &str = "revolt_test";
 
 #[cfg(feature = "mongodb")]
 pub use self::mongodb::*;
@@ -45,12 +45,9 @@ impl DatabaseInfo {
         match self {
             DatabaseInfo::Auto => {
                 if std::env::var("TEST_DB").is_ok() {
-                    DatabaseInfo::Test(format!(
-                        "revolt_test_{}",
-                        rand::thread_rng().gen_range(1_000_000..10_000_000)
-                    ))
-                    .connect()
-                    .await
+                    DatabaseInfo::Test(SHARED_TEST_DATABASE.to_string())
+                        .connect()
+                        .await
                 } else if !config.database.mongodb.is_empty() {
                     #[cfg(feature = "mongodb")]
                     return DatabaseInfo::MongoDb {
@@ -63,6 +60,15 @@ impl DatabaseInfo {
                     #[cfg(not(feature = "mongodb"))]
                     return Err("MongoDB not enabled.".to_string());
                 } else {
+                    // Don't silently fall back to the in-memory reference database
+                    // when MongoDB support is available but no URL was configured
+                    #[cfg(feature = "mongodb")]
+                    return Err("No MongoDB connection URL configured! \
+                        Set `database.mongodb` in Revolt.toml \
+                        or the REVOLT__DATABASE__MONGODB environment variable."
+                        .to_string());
+
+                    #[cfg(not(feature = "mongodb"))]
                     DatabaseInfo::Reference.connect().await
                 }
             }

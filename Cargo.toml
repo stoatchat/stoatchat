@@ -44,6 +44,7 @@ validator = "0.16"
 uuid = "1.19.0"
 ulid = "1.2.1"
 nanoid = "0.4.0"
+subtle = "2.6.1"
 typenum = "1.17.0"
 num_enum = "0.6.1"
 bitfield = "0.13.2"
@@ -136,6 +137,7 @@ sha2 = "0.10.8"
 kamadak-exif = "0.5.4"
 webp = "0.3.0"
 image = "0.25.2"
+gif = "0.14" # keep in sync with the version used by image
 thumbhash = "0.1.0"
 lcms2 = "6.1.1"        # for color profile processing
 

@@ -34,6 +34,7 @@ mod tests {
     #[rocket::async_test]
     async fn success() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, _) = harness.new_user().await;
         let mut pubsub = PubSubTestHelper::new(&format!("{}!", &account.id)).await;
 
@@ -42,7 +43,7 @@ mod tests {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "disable_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let ticket = MFATicket::new(account.id.to_string(), true);
@@ -83,6 +84,7 @@ mod tests {
     #[rocket::async_test]
     async fn fail_mfa() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, _) = harness.new_user().await;
 
         let totp = Totp::Enabled {
@@ -90,7 +92,7 @@ mod tests {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "disable_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let res = harness.client

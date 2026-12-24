@@ -1,25 +1,29 @@
 use indexmap::{IndexMap, IndexSet};
 use iso8601_timestamp::Timestamp;
-use revolt_config::{config, FeaturesLimits};
+use revolt_config::{FeaturesLimits, capture_error, config};
 use revolt_models::v0::{
     self, BulkMessageResponse, DataMessageSend, Embed, MessageAuthor, MessageFlags, MessageSort,
-    MessageWebhook, PushNotification, ReplyIntent, SendableEmbed, Text,
+    MessageWebhook, ReplyIntent, SYSTEM_USER_ID, SendableEmbed, Text,
 };
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission, PermissionValue};
-use revolt_result::{ErrorType, Result};
+use revolt_permissions::{ChannelPermission, PermissionValue, calculate_channel_permissions};
+use revolt_result::{ErrorType, Result, ToRevoltError};
 use std::str::FromStr;
 use std::time::SystemTime;
 use std::{collections::HashSet, hash::RandomState};
 use ulid::Ulid;
 use validator::Validate;
 
-use crate::{events::client::EventV1, util::{
-    bulk_permissions::BulkDatabasePermissionQuery, idempotency::IdempotencyKey,
-    permissions::DatabasePermissionQuery,
-}, Channel, Database, Emoji, EmojiParent, File, User, AMQP};
+use crate::{
+    AMQP, Channel, Database, Emoji, EmojiParent, File, User,
+    events::client::EventV1,
+    util::{
+        bulk_permissions::BulkDatabasePermissionQuery, idempotency::IdempotencyKey,
+        permissions::DatabasePermissionQuery,
+    },
+};
 
 #[cfg(feature = "tasks")]
-use crate::tasks::{self, ack::AckEvent};
+use crate::tasks;
 
 auto_derived_partial!(
     /// Message
@@ -265,7 +269,7 @@ impl Message {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_api(
         db: &Database,
-        amqp: Option<&AMQP>,
+        amqp: &AMQP,
         channel: Channel,
         data: DataMessageSend,
         author: MessageAuthor<'_>,
@@ -350,7 +354,7 @@ impl Message {
         let (author_id, webhook) = match &author {
             MessageAuthor::User(user) => (user.id.clone(), None),
             MessageAuthor::Webhook(webhook) => (webhook.id.clone(), Some((*webhook).clone())),
-            MessageAuthor::System { .. } => ("00000000000000000000000000".to_string(), None),
+            MessageAuthor::System { .. } => (SYSTEM_USER_ID.to_string(), None),
         };
 
         // Start constructing the message
@@ -364,7 +368,7 @@ impl Message {
                 .map(|interactions| interactions.into())
                 .unwrap_or_default(),
             author: author_id,
-            webhook: webhook.map(|w| w.into()),
+            webhook: webhook.clone().map(|w| w.into()),
             flags: data.flags,
             ..Default::default()
         };
@@ -385,9 +389,14 @@ impl Message {
             mut role_mentions,
             mut mentions_everyone,
             mut mentions_online,
-            emojis,
+            mut emojis,
             ..
         } = message_mentions;
+
+        emojis.extend(Message::collect_emojis(
+            None,
+            data.embeds.as_deref().unwrap_or_default(),
+        ));
 
         if allow_mass_mentions && server_id.is_some() && !role_mentions.is_empty() {
             let server_data = db
@@ -410,10 +419,12 @@ impl Message {
                 "Mentioned everyone: {}, mentioned online: {}, mentioned roles: {:?}",
                 mentions_everyone, mentions_online, &role_mentions
             );
+            let mut perms: Option<PermissionValue> = None;
+
             if let Some(user) = match author {
                 MessageAuthor::User(user) => Some(Ok(user)),
                 MessageAuthor::System { .. } => Some(Err(())), // DISALLOWED
-                MessageAuthor::Webhook(..) => None,            // Bypass check
+                MessageAuthor::Webhook(..) => None,
             } {
                 if user.is_err() {
                     return Err(create_error!(InvalidProperty));
@@ -421,8 +432,12 @@ impl Message {
                 let owned_user: User = user.unwrap().to_owned().into();
 
                 let mut query = DatabasePermissionQuery::new(db, &owned_user).channel(&channel);
-                let perms = calculate_channel_permissions(&mut query).await;
+                perms = Some(calculate_channel_permissions(&mut query).await);
+            } else if let Some(ref webhook) = webhook {
+                perms = Some(PermissionValue::from_raw(webhook.permissions));
+            }
 
+            if let Some(perms) = perms {
                 if (mentions_everyone || mentions_online)
                     && !perms.has_channel_permission(ChannelPermission::MentionEveryone)
                 {
@@ -438,6 +453,8 @@ impl Message {
                         permission: ChannelPermission::MentionRoles.to_string()
                     }));
                 }
+            } else {
+                unreachable!("Author is webhook but no webhook present?")
             }
         }
 
@@ -619,7 +636,7 @@ impl Message {
 
         // Send the message
         message
-            .send(db, amqp, author, user, member, &channel, generate_embeds)
+            .send(db, amqp, user, member, &channel, generate_embeds)
             .await?;
 
         Ok(message)
@@ -633,9 +650,6 @@ impl Message {
         member: Option<v0::Member>,
         is_dm: bool,
         generate_embeds: bool,
-        // This determines if this function should queue the mentions task or if somewhere else will.
-        // If this is true, you MUST call tasks::ack::queue yourself.
-        mentions_elsewhere: bool,
     ) -> Result<()> {
         db.insert_message(self).await?;
 
@@ -648,48 +662,25 @@ impl Message {
         #[cfg(feature = "tasks")]
         tasks::last_message_id::queue(self.channel.to_string(), self.id.to_string(), is_dm).await;
 
-        // Add mentions for affected users
-        #[cfg(feature = "tasks")]
-        if !mentions_elsewhere {
-            if let Some(mentions) = &self.mentions {
-                tasks::ack::queue_message(
-                    self.channel.to_string(),
-                    AckEvent::ProcessMessage {
-                        messages: vec![(
-                            None,
-                            self.clone(),
-                            mentions.clone(),
-                            self.has_suppressed_notifications(),
-                        )],
-                    },
-                )
-                .await;
-            }
-        }
-
         // Generate embeds
         #[cfg(feature = "tasks")]
-        if generate_embeds {
-            if let Some(content) = &self.content {
-                tasks::process_embeds::queue(
-                    self.channel.to_string(),
-                    self.id.to_string(),
-                    content.clone(),
-                )
-                .await;
-            }
+        if generate_embeds && let Some(content) = &self.content {
+            tasks::process_embeds::queue(
+                self.channel.to_string(),
+                self.id.to_string(),
+                content.clone(),
+            )
+            .await;
         }
 
         Ok(())
     }
 
     /// Send a message
-    #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &mut self,
         db: &Database,
-        _amqp: Option<&AMQP>, // this is optional mostly for tests.
-        author: MessageAuthor<'_>,
+        amqp: &AMQP,
         user: Option<v0::User>,
         member: Option<v0::Member>,
         channel: &Channel,
@@ -701,52 +692,12 @@ impl Message {
             member.clone(),
             matches!(channel, Channel::DirectMessage { .. }),
             generate_embeds,
-            true,
         )
         .await?;
 
-        let is_dm_or_group = matches!(
-            channel,
-            Channel::DirectMessage { .. } | Channel::Group { .. }
-        );
-
-        if !self.has_suppressed_notifications()
-            && (is_dm_or_group || self.mentions.is_some() || self.contains_mass_push_mention())
-        {
-            // send Push notifications
-            #[cfg(feature = "tasks")]
-            tasks::ack::queue_message(
-                self.channel.to_string(),
-                AckEvent::ProcessMessage {
-                    messages: vec![(
-                        Some(
-                            PushNotification::from(
-                                self.clone().into_model(user, member),
-                                Some(author.clone()),
-                                channel.to_owned().into(),
-                            )
-                            .await,
-                        ),
-                        self.clone(),
-                        match channel {
-                            Channel::DirectMessage { recipients, .. }
-                            | Channel::Group { recipients, .. } => recipients
-                                .iter()
-                                .filter(|uid| *uid != author.id())
-                                .cloned()
-                                .collect(),
-                            Channel::TextChannel { .. } => {
-                                self.mentions.clone().unwrap_or_default()
-                            }
-                            _ => vec![],
-                        },
-                        false, // branch already dictates this
-                    )],
-                },
-            )
-            .await;
+        if let Err(e) = amqp.message_sent(self, channel).await {
+            capture_error(&e);
         }
-
         Ok(())
     }
 
@@ -954,12 +905,47 @@ impl Message {
         Ok(())
     }
 
+    /// Collect custom emoji IDs used in message content and embed text
+    pub fn collect_emojis(content: Option<&str>, embeds: &[SendableEmbed]) -> HashSet<String> {
+        let embed_text = embeds
+            .iter()
+            .flat_map(|embed| [embed.title.as_deref(), embed.description.as_deref()])
+            .flatten();
+
+        content
+            .into_iter()
+            .chain(embed_text)
+            .flat_map(|text| revolt_parser::parse_message(text).emojis)
+            .collect()
+    }
+
+    /// Ensure the given emoji IDs may be used in this channel with these permissions
+    pub async fn validate_external_emojis(
+        db: &Database,
+        channel: &Channel,
+        permissions: &PermissionValue,
+        emoji_ids: &[String],
+    ) -> Result<()> {
+        if let Some(server_id) = channel.server()
+            && Message::any_foreign_emoji(db, server_id, emoji_ids).await?
+        {
+            permissions
+                .throw_if_lacking_channel_permission(ChannelPermission::UseExternalEmojis)?;
+        }
+
+        Ok(())
+    }
+
     /// Check whether any of the given emoji IDs belong to a server other than `server_id`
     async fn any_foreign_emoji(
         db: &Database,
         server_id: &str,
         emoji_ids: &[String],
     ) -> Result<bool> {
+        if emoji_ids.is_empty() {
+            return Ok(false);
+        }
+
         let resolved = db.fetch_emojis(emoji_ids).await.map_err(|e| {
             revolt_config::capture_error(&e);
             create_database_error!("find", "emojis")
@@ -976,8 +962,9 @@ impl Message {
         db: &Database,
         user: &User,
         query: &mut DatabasePermissionQuery<'_>,
-        emoji: &str,
+        mut emoji: &str,
     ) -> Result<()> {
+        emoji = emoji.strip_prefix('\u{200C}').unwrap_or(emoji);
         // Check how many reactions are already on the message
         let config = config().await;
         if self.reactions.len() >= config.features.limits.global.message_reactions
@@ -1007,7 +994,9 @@ impl Message {
                 if Message::any_foreign_emoji(db, &server_id, &[emoji.to_string()]).await? {
                     calculate_channel_permissions(query)
                         .await
-                        .throw_if_lacking_channel_permission(ChannelPermission::UseExternalEmojis)?;
+                        .throw_if_lacking_channel_permission(
+                            ChannelPermission::UseExternalEmojis,
+                        )?;
                 }
             }
         }
@@ -1156,7 +1145,8 @@ impl Message {
     }
 
     /// Remove a reaction from a message
-    pub async fn remove_reaction(&self, db: &Database, user: &str, emoji: &str) -> Result<()> {
+    pub async fn remove_reaction(&self, db: &Database, user: &str, mut emoji: &str) -> Result<()> {
+        emoji = emoji.strip_prefix('\u{200C}').unwrap_or(emoji);
         // Check if it actually exists
         let empty = if let Some(users) = self.reactions.get(emoji) {
             if !users.contains(user) {
@@ -1188,7 +1178,8 @@ impl Message {
     }
 
     /// Remove a reaction from a message
-    pub async fn clear_reaction(&self, db: &Database, emoji: &str) -> Result<()> {
+    pub async fn clear_reaction(&self, db: &Database, mut emoji: &str) -> Result<()> {
+        emoji = emoji.strip_prefix('\u{200C}').unwrap_or(emoji);
         // Send reaction event
         EventV1::MessageRemoveReaction {
             id: self.id.to_string(),
@@ -1214,7 +1205,7 @@ impl SystemMessage {
         Message {
             id: Ulid::new().to_string(),
             channel,
-            author: "00000000000000000000000000".to_string(),
+            author: SYSTEM_USER_ID.to_string(),
             system: Some(self),
 
             ..Default::default()
@@ -1224,7 +1215,12 @@ impl SystemMessage {
 
 impl Interactions {
     /// Validate interactions info is correct
-    pub async fn validate(&self, db: &Database, permissions: &PermissionValue) -> Result<()> {
+    pub async fn validate(
+        &self,
+        db: &Database,
+        channel: &Channel,
+        permissions: &PermissionValue,
+    ) -> Result<()> {
         let config = config().await;
 
         if let Some(reactions) = &self.reactions {
@@ -1239,6 +1235,14 @@ impl Interactions {
                     return Err(create_error!(InvalidOperation));
                 }
             }
+
+            let emoji_ids: Vec<String> = reactions
+                .iter()
+                .filter(|reaction| Ulid::from_str(reaction).is_ok())
+                .cloned()
+                .collect();
+
+            Message::validate_external_emojis(db, channel, permissions, &emoji_ids).await?;
         }
 
         Ok(())

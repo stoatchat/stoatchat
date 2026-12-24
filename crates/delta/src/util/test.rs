@@ -6,7 +6,8 @@ use redis_kiss::redis::aio::PubSub;
 use revolt_database::util::email::normalise_email;
 use revolt_database::util::password::hash_password;
 use revolt_database::{
-    AMQP, Bot, Channel, Database, Member, Message, PartialRole, Server, User, events::client::EventV1,
+    AMQP, Bot, Channel, Database, Emoji, EmojiParent, Member, Message, PartialRole, Server, User,
+    events::client::EventV1,
 };
 use revolt_database::{Account, EmailVerification, Session};
 use revolt_database::{Role, util::idempotency::IdempotencyKey};
@@ -16,6 +17,7 @@ use rocket::http::Header;
 use rocket::local::asynchronous::{Client, LocalRequest, LocalResponse};
 use rocket::tokio;
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 pub struct TestHarness {
     pub client: Client,
@@ -46,6 +48,11 @@ impl TestHarness {
             .take(20)
             .map(char::from)
             .collect()
+    }
+
+    /// Emails are uniquely indexed in the shared test database
+    pub fn rand_email(domain: &str) -> String {
+        format!("{}@{domain}", TestHarness::rand_string().to_lowercase())
     }
 
     pub async fn new_user(&self) -> (Account, Session, User) {
@@ -153,7 +160,7 @@ impl TestHarness {
         let channel = &channels[0];
         let message = Message::create_from_api(
             &self.db,
-            None,
+            &self.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Test message".to_string()),
@@ -164,6 +171,7 @@ impl TestHarness {
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&self.db, Some(user)).await),
             Some(user.clone().into(&self.db, Some(user)).await),
@@ -219,12 +227,31 @@ impl TestHarness {
         panic!("Email not found.")
     }
 
-    pub async fn new_bot(&self, user: &User,) -> (Bot, User) {
+    pub async fn new_bot(&self, user: &User) -> (Bot, User) {
         let (bot, bot_user) = Bot::create(&self.db, TestHarness::rand_string(), user, None)
             .await
             .expect("`Bot`");
 
         (bot, bot_user)
+    }
+
+    pub async fn new_emoji(&self, server: &Server, creator: &User) -> Emoji {
+        let emoji = Emoji {
+            id: Ulid::new().to_string(),
+            parent: EmojiParent::Server {
+                id: server.id.clone(),
+            },
+            creator_id: creator.id.clone(),
+            name: "test_emoji".to_string(),
+            animated: false,
+            nsfw: false,
+        };
+
+        emoji
+            .create(&self.db)
+            .await
+            .expect("Failed to create emoji");
+        emoji
     }
 }
 

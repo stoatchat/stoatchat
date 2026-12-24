@@ -153,8 +153,34 @@ Data for use by client, data structures match the API specification.
     "user_settings"?: [{..}],
     "channel_unreads"?: [{..}],
     "policy_changes"?: [{..}],
+    "entitlements"?: [{..}],
+    "notification_settings"?: [{..}],
 }
 ```
+
+#### Notification Settings
+
+`notification_settings` lists each notification preference you've changed, across your servers, their channels, your DMs and your groups. An entry looks like this:
+
+```json
+{
+    "user": "user id",
+    "server"?: "server id",
+    "channel"?: "channel id",
+    "preference": "AllMessages"
+}
+```
+
+`preference` is one of `AllMessages`, `Mentions` or `None`. The fields you get tell you what the entry covers:
+
+- `server` alone: the whole server.
+- `server` and `channel`: one channel, overriding its server's entry.
+- `channel` alone: a DM or group.
+
+The server will never provide any channels/servers that are set to `Mentions`, 
+as this is considered the default and is not stored.
+
+`AllMessages` only takes effect for small servers, regardless of what the user sets.
 
 ### Message
 
@@ -506,6 +532,21 @@ Your relationship with another user has changed.
 
 - `user` field contains a User object.
 - `status` field matches Relationship Status in API.
+
+### EntitlementsUpdate
+
+Your entitlements have changed, for example a premium subscription started, was renewed or ended.
+
+```json
+{
+  "type": "EntitlementsUpdate",
+  "entitlements": [{..}]
+}
+```
+
+- `entitlements` lists every entitlement you currently hold and replaces any earlier list; objects match Entitlement in API, as returned by `GET /users/@me/entitlements`.
+- Only sent to your own sessions.
+- An entitlement that simply reaches its `expires_at` does not send this event => compare `expires_at` against the current time.
 
 ### UserPlatformWipe
 
