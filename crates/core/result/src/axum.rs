@@ -1,7 +1,7 @@
 use axum::{
-    http::{header, StatusCode},
-    response::IntoResponse,
     Json,
+    http::{StatusCode, header},
+    response::IntoResponse,
 };
 
 use crate::{Error, ErrorType};
@@ -26,6 +26,7 @@ impl IntoResponse for Error {
             ErrorType::BlockedByOther => StatusCode::FORBIDDEN,
             ErrorType::NotFriends => StatusCode::FORBIDDEN,
             ErrorType::TooManyPendingFriendRequests { .. } => StatusCode::BAD_REQUEST,
+            ErrorType::AccountRestricted { .. } => StatusCode::LOCKED,
 
             ErrorType::UnknownChannel => StatusCode::NOT_FOUND,
             ErrorType::UnknownMessage => StatusCode::NOT_FOUND,

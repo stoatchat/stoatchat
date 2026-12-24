@@ -1,18 +1,18 @@
 use revolt_config::config;
 use revolt_database::{
+    Database, User, UserFlagsValue,
     util::{permissions::perms, reference::Reference},
     voice::{
-        delete_voice_state, get_channel_node, get_user_voice_channels, get_voice_channel_members,
-        raise_if_in_voice, set_call_notification_recipients, set_channel_node, UserVoiceChannel,
-        VoiceClient,
+        UserVoiceChannel, VoiceClient, delete_voice_state, get_channel_node,
+        get_user_voice_channels, get_voice_channel_members, raise_if_in_voice,
+        set_call_notification_recipients, set_channel_node,
     },
-    Database, User,
 };
 use revolt_models::v0;
-use revolt_permissions::{calculate_channel_permissions, ChannelPermission};
-use revolt_result::{create_error, Result};
+use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
+use revolt_result::{Result, create_error};
 
-use rocket::{serde::json::Json, State};
+use rocket::{State, serde::json::Json};
 
 /// # Join Call
 ///
@@ -28,6 +28,13 @@ pub async fn call(
 ) -> Result<Json<v0::CreateVoiceUserResponse>> {
     if !voice_client.is_enabled() {
         return Err(create_error!(LiveKitUnavailable));
+    }
+
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedJoinVoice) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Join Voice".to_string()
+        }));
     }
 
     let v0::DataJoinCall {
@@ -118,4 +125,31 @@ pub async fn call(
         token,
         url: node_host.clone(),
     }))
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{rocket, util::test::TestHarness};
+    use revolt_models::v0;
+
+    #[rocket::async_test]
+    async fn restricted_join_voice() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (_, channels) = harness.new_server(&user).await;
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedJoinVoice])
+            .await;
+
+        // No unrestricted control here: a successful join needs a live LiveKit node.
+        let response = harness
+            .post_json(
+                &session,
+                format!("/channels/{}/join_call", channels[0].id()),
+                json!({}),
+            )
+            .await;
+        TestHarness::assert_restricted(response, "Join Voice").await;
+    }
 }

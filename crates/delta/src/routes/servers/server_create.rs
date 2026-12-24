@@ -1,10 +1,10 @@
 use revolt_config::config;
-use revolt_database::{Database, Member, Server, User};
+use revolt_database::{Database, Member, Server, User, UserFlagsValue};
 use revolt_models::v0;
-use revolt_result::{create_error, Result};
+use revolt_result::{Result, create_error};
 
-use rocket::serde::json::Json;
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Create Server
@@ -19,6 +19,13 @@ pub async fn create_server(
 ) -> Result<Json<v0::CreateServerLegacyResponse>> {
     if user.bot.is_some() {
         return Err(create_error!(IsBot));
+    }
+
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedCreateServer) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Create Server".to_string()
+        }));
     }
 
     let config = config().await;
@@ -55,4 +62,35 @@ pub async fn create_server(
         server: server.into(db).await,
         channels: channels.into_iter().map(|channel| channel.into()).collect(),
     }))
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{rocket, util::test::TestHarness};
+    use revolt_models::v0;
+    use rocket::http::Status;
+
+    #[rocket::async_test]
+    async fn restricted_create_server() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+
+        let response = harness
+            .post_json(&session, "/servers/create".into(), json!({ "name": "ok" }))
+            .await;
+        assert_eq!(
+            response.status(),
+            Status::Ok,
+            "control: unrestricted server create"
+        );
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedCreateServer])
+            .await;
+
+        let response = harness
+            .post_json(&session, "/servers/create".into(), json!({ "name": "no" }))
+            .await;
+        TestHarness::assert_restricted(response, "Create Server").await;
+    }
 }

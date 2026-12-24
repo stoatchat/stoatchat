@@ -1,9 +1,9 @@
 use std::io::Cursor;
 
 use rocket::{
+    Request, Response,
     http::{ContentType, Status},
     response::{self, Responder},
-    Request, Response,
 };
 
 use crate::{Error, ErrorType};
@@ -28,6 +28,7 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::BlockedByOther => Status::Forbidden,
             ErrorType::NotFriends => Status::Forbidden,
             ErrorType::TooManyPendingFriendRequests { .. } => Status::BadRequest,
+            ErrorType::AccountRestricted { .. } => Status::Locked,
 
             ErrorType::UnknownChannel => Status::NotFound,
             ErrorType::UnknownMessage => Status::NotFound,

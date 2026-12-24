@@ -62,11 +62,11 @@ impl serde::Serialize for Error {
 
         let location = match self.error_type {
             ErrorType::InvalidCredentials
-                | ErrorType::InvalidSession
-                | ErrorType::InvalidToken
-                | ErrorType::UnverifiedAccount
-                | ErrorType::LockedOut
-                | ErrorType::DisallowedMFAMethod => None,
+            | ErrorType::InvalidSession
+            | ErrorType::InvalidToken
+            | ErrorType::UnverifiedAccount
+            | ErrorType::LockedOut
+            | ErrorType::DisallowedMFAMethod => None,
             _ => self.location.as_deref(),
         };
 
@@ -109,6 +109,9 @@ pub enum ErrorType {
     NotFriends,
     TooManyPendingFriendRequests {
         max: usize,
+    },
+    AccountRestricted {
+        restriction: String,
     },
 
     // ? Channel related errors
