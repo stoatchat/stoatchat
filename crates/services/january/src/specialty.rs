@@ -65,7 +65,13 @@ impl SpecialtySitesGenerator {
         )
         .map_err(|_| create_error!(ProxyError))?;
 
-        let mut maintext = twitter.status.text.clone();
+        let display_text = twitter
+            .status
+            .translation
+            .as_ref()
+            .map(|t| t.text.clone())
+            .unwrap_or_else(|| twitter.status.text.clone());
+        let mut maintext = display_text.clone();
 
         match twitter.status.quote {
             Some(FxTwitterQuote::Status(ref quote)) => {
@@ -126,7 +132,7 @@ impl SpecialtySitesGenerator {
             original_url: Some(url),
             special: Some(Special::XApp {
                 id: twitter.status.id.clone(),
-                text: twitter.status.text.clone(),
+                text: display_text,
                 author_name: twitter.author.name.clone(),
                 author_url: twitter.author.url,
                 author_handle: twitter.author.screen_name.clone(),
