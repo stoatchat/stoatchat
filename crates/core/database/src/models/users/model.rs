@@ -1,4 +1,9 @@
-use std::{collections::HashSet, str::FromStr, sync::OnceLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::OnceLock,
+    time::Duration,
+};
 
 use crate::{
     AMQP, Channel, Database, File, Message, RatelimitEvent,
@@ -11,7 +16,7 @@ use iso8601_timestamp::Timestamp;
 use once_cell::sync::Lazy;
 use rand::seq::SliceRandom;
 use regex::{Regex, RegexBuilder};
-use revolt_config::{FeaturesLimits, config};
+use revolt_config::{FeaturesLimits, PartialFeaturesLimits, config};
 use revolt_models::v0::{self, EntitlementKey, SYSTEM_USER_ID, UserBadges, UserFlags};
 use revolt_presence::filter_online;
 use revolt_result::{Result, create_error};
@@ -50,6 +55,60 @@ async fn granted_to_everyone() -> &'static [EntitlementKey] {
         .collect();
 
     GRANTED.get_or_init(|| keys)
+}
+
+/// Resolved `features.limits.entitlement`, cached like [`granted_to_everyone`]
+pub async fn entitlement_limits() -> &'static HashMap<EntitlementKey, PartialFeaturesLimits> {
+    static LIMITS: OnceLock<HashMap<EntitlementKey, PartialFeaturesLimits>> = OnceLock::new();
+    if let Some(limits) = LIMITS.get() {
+        return limits;
+    }
+
+    let config = config().await;
+    let limits = &config.features.limits;
+    let body_limit = limits.global.body_limit_size;
+
+    for (tier, sizes) in [
+        ("new_user", &limits.new_user.file_upload_size_limit),
+        ("default", &limits.default.file_upload_size_limit),
+    ] {
+        for (tag, &size) in sizes {
+            if size > body_limit {
+                log::warn!(
+                    "features.limits.{tier}.file_upload_size_limit.{tag} ({size}) exceeds features.limits.global.body_limit_size ({body_limit})"
+                );
+            }
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    for (name, partial) in &limits.entitlement {
+        let Some(key) = EntitlementKey::ALL
+            .iter()
+            .find(|key| key.id().eq_ignore_ascii_case(name)) // env vars are always lowercase
+            .copied()
+        else {
+            log::warn!("Ignoring unknown entitlement {name} in features.limits.entitlement");
+            continue;
+        };
+
+        for (tag, &size) in partial.file_upload_size_limit.iter().flatten() {
+            if !limits.default.file_upload_size_limit.contains_key(tag) {
+                log::warn!(
+                    "features.limits.entitlement.{name}.file_upload_size_limit.{tag} is not a known upload tag"
+                );
+            }
+            if size > body_limit {
+                log::warn!(
+                    "features.limits.entitlement.{name}.file_upload_size_limit.{tag} ({size}) exceeds features.limits.global.body_limit_size ({body_limit})"
+                );
+            }
+        }
+
+        resolved.insert(key, partial.clone());
+    }
+
+    LIMITS.get_or_init(|| resolved)
 }
 
 auto_derived_partial!(
@@ -340,14 +399,7 @@ impl User {
         };
 
         message
-            .send(
-                db,
-                amqp,
-                Some(model_user),
-                None,
-                &channel,
-                false,
-            )
+            .send(db, amqp, Some(model_user), None, &channel, false)
             .await?;
 
         Ok(message)
@@ -356,7 +408,7 @@ impl User {
     /// Get limits for this user
     pub async fn limits(&self) -> FeaturesLimits {
         let config = config().await;
-        if ulid::Ulid::from_str(&self.id)
+        let base = if ulid::Ulid::from_str(&self.id)
             .expect("`ulid`")
             .datetime()
             .elapsed()
@@ -366,6 +418,23 @@ impl User {
             config.features.limits.new_user
         } else {
             config.features.limits.default
+        };
+
+        let table = entitlement_limits().await;
+        if table.is_empty() {
+            return base;
+        }
+
+        let active = self.active_entitlements().await;
+        let overrides: Vec<&PartialFeaturesLimits> = active
+            .iter()
+            .filter_map(|entitlement| table.get(&entitlement.key))
+            .collect();
+
+        if overrides.is_empty() {
+            base
+        } else {
+            base.with_overrides(&overrides)
         }
     }
 
@@ -417,6 +486,29 @@ impl User {
             .iter()
             .flatten()
             .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
+    }
+
+    /// Public badges derived from this user's active entitlements
+    ///
+    /// Bots and the system user do not receive entitlement badges.
+    pub async fn entitlement_badges(&self) -> Vec<v0::EntitlementBadge> {
+        if self.bot.is_some() || self.id == SYSTEM_USER_ID {
+            return Vec::new();
+        }
+
+        let mut badges: Vec<v0::EntitlementBadge> = self
+            .active_entitlements()
+            .await
+            .into_iter()
+            .filter(|entitlement| entitlement.key.has_badge())
+            .map(|entitlement| v0::EntitlementBadge {
+                key: entitlement.key,
+                since: entitlement.since,
+            })
+            .collect();
+
+        badges.sort_by_key(|badge| badge.key.id());
+        badges
     }
 
     /// Get the relationship with another user
@@ -1247,5 +1339,95 @@ mod tests {
 
             assert!(user.profile.as_ref().unwrap().background.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn entitlement_badges_reflect_active_subscription() {
+        use crate::{BotInformation, Entitlement};
+        use iso8601_timestamp::{Duration, Timestamp};
+        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID};
+
+        let now = Timestamp::now_utc();
+        let future = now.checked_add(Duration::days(30)).unwrap();
+        let past = Timestamp::UNIX_EPOCH;
+        let since = now.checked_sub(Duration::days(90)).unwrap();
+
+        let make_user = |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| {
+            User {
+                id,
+                username: "Test".to_string(),
+                discriminator: "0001".to_string(),
+                display_name: None,
+                pronouns: None,
+                avatar: None,
+                relations: None,
+                badges: None,
+                status: None,
+                profile: None,
+                flags: None,
+                privileged: false,
+                bot,
+                ratelimit_overrides: None,
+                suspended_until: None,
+                last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
+                entitlements: Some(entitlements),
+            }
+        };
+
+        let sub = Entitlement {
+            key: EntitlementKey::UpcomingSubscription,
+            expires_at: future,
+            revision: 1,
+            source: "test".to_string(),
+            since,
+            updated_at: now,
+        };
+        let staff = Entitlement {
+            key: EntitlementKey::StoatStaff,
+            expires_at: future,
+            revision: 1,
+            source: "test".to_string(),
+            since,
+            updated_at: now,
+        };
+
+        // Regular user with active UpcomingSubscription and StoatStaff only gets UpcomingSubscription badge
+        let user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![sub.clone(), staff.clone()],
+        );
+        assert_eq!(
+            user.entitlement_badges().await,
+            vec![EntitlementBadge {
+                key: EntitlementKey::UpcomingSubscription,
+                since,
+            }]
+        );
+
+        // Expired subscription yields no badge
+        let expired_user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![Entitlement {
+                expires_at: past,
+                ..sub.clone()
+            }],
+        );
+        assert!(expired_user.entitlement_badges().await.is_empty());
+
+        // Bots do not receive entitlement badges
+        let bot_user = make_user(
+            ulid::Ulid::new().to_string(),
+            Some(BotInformation {
+                owner: ulid::Ulid::new().to_string(),
+            }),
+            vec![sub.clone()],
+        );
+        assert!(bot_user.entitlement_badges().await.is_empty());
+
+        // System user does not receive entitlement badges
+        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub]);
+        assert!(system_user.entitlement_badges().await.is_empty());
     }
 }

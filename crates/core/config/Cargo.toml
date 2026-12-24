@@ -23,6 +23,7 @@ cached = { workspace = true }
 
 # Serde
 serde = { workspace = true }
+revolt_optional_struct = { workspace = true }
 
 # Async
 futures-locks = { workspace = true }

@@ -112,7 +112,7 @@ pub struct FxTwitterMediaVideoElement {
     pub thumbnail_url: String,
     pub width: usize,
     pub height: usize,
-    pub duration: usize,
+    pub duration: f64,
     pub format: String,
     pub formats: Vec<FxTwitterMediaVideoElementFormat>,
 }

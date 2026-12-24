@@ -17,7 +17,8 @@ use crate::util::entitlement_issuer::EntitlementIssuer;
 /// revision than the request if the request was stale.
 ///
 /// A time in the past for `expires_at` revokes the entitlement. An applied
-/// write sends the user an `EntitlementsUpdate` event.
+/// write sends the user an `EntitlementsUpdate` event, and a `UserUpdate`
+/// event if it changes the user's public entitlement badges.
 ///
 /// This is intentionally left out of the OpenAPI docs.
 /// It uses the config key api.entitlements.issuers to determine access. This is intended for server to server communication.
@@ -41,7 +42,7 @@ pub async fn set_entitlement(
         updated_at: Timestamp::now_utc(),
     };
 
-    let stored = db
+    let (stored, previous) = db
         .set_user_entitlement(user_id, &entitlement)
         .await
         .map_err(|error| match error.error_type {
@@ -49,14 +50,17 @@ pub async fn set_entitlement(
             _ => error,
         })?;
 
-    if stored.revision != entitlement.revision {
-        info!(
-            "Ignored stale {} entitlement for {user_id} (revision {} <= {})",
-            key.slug(),
-            entitlement.revision,
-            stored.revision
-        );
-    } else {
+    if let Some(mut previous) = previous {
+        let badge_changed = if key.has_badge() {
+            let previous_badges = previous.entitlement_badges().await;
+            let entitlements = previous.entitlements.get_or_insert_with(Vec::new);
+            entitlements.retain(|existing| existing.key != key);
+            entitlements.push(stored.clone());
+            previous_badges != previous.entitlement_badges().await
+        } else {
+            false
+        };
+
         let user = db.fetch_user(user_id).await?;
         EventV1::EntitlementsUpdate {
             entitlements: user
@@ -68,6 +72,24 @@ pub async fn set_entitlement(
         }
         .p(user_id.to_string())
         .await;
+
+        if badge_changed {
+            EventV1::UserUpdate {
+                id: user_id.to_string(),
+                data: v0::PartialUser::default(),
+                clear: vec![],
+                event_id: Some(ulid::Ulid::new().to_string()),
+            }
+            .p(user_id.to_string())
+            .await;
+        }
+    } else {
+        info!(
+            "Ignored stale {} entitlement for {user_id} (revision {} <= {})",
+            key.slug(),
+            entitlement.revision,
+            stored.revision
+        );
     }
 
     Ok(Json(stored.into()))
@@ -79,7 +101,7 @@ mod test {
     use revolt_models::v0;
     use rocket::http::{ContentType, Header, Status};
 
-    use revolt_database::events::client::EventV1;
+    use revolt_database::{Entitlement, events::client::EventV1};
 
     use crate::{
         rocket,
@@ -170,7 +192,10 @@ mod test {
         assert_eq!(entitlement.source, "test");
 
         let user = harness.db.fetch_user(&user.id).await.unwrap();
-        assert!(user.has_entitlement(v0::EntitlementKey::UpcomingSubscription).await);
+        assert!(
+            user.has_entitlement(v0::EntitlementKey::UpcomingSubscription)
+                .await
+        );
 
         let response = harness
             .client
@@ -182,8 +207,45 @@ mod test {
 
         assert_eq!(response.status(), Status::Ok);
         let user = harness.db.fetch_user(&user.id).await.unwrap();
-        assert!(!user.has_entitlement(v0::EntitlementKey::UpcomingSubscription).await);
+        assert!(
+            !user
+                .has_entitlement(v0::EntitlementKey::UpcomingSubscription)
+                .await
+        );
         assert_eq!(user.entitlements.unwrap().len(), 1);
+    }
+
+    #[rocket::async_test]
+    async fn entitlement_overrides_limits() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+        let base = user.limits().await;
+
+        harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(in_days(30), 1))
+            .dispatch()
+            .await;
+
+        // Revolt.test.toml sets message_length = 4321 for UpcomingSubscription
+        let user = harness.db.fetch_user(&user.id).await.unwrap();
+        let limits = user.limits().await;
+        assert_eq!(limits.message_length, 4321);
+        assert_eq!(limits.bots, base.bots);
+        assert_eq!(limits.file_upload_size_limit, base.file_upload_size_limit);
+
+        harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(Timestamp::UNIX_EPOCH, 2))
+            .dispatch()
+            .await;
+
+        let user = harness.db.fetch_user(&user.id).await.unwrap();
+        assert_eq!(user.limits().await.message_length, base.message_length);
     }
 
     #[rocket::async_test]
@@ -215,7 +277,11 @@ mod test {
         assert_eq!(entitlement.expires_at, Timestamp::UNIX_EPOCH);
 
         let user = harness.db.fetch_user(&user.id).await.unwrap();
-        assert!(!user.has_entitlement(v0::EntitlementKey::UpcomingSubscription).await);
+        assert!(
+            !user
+                .has_entitlement(v0::EntitlementKey::UpcomingSubscription)
+                .await
+        );
     }
 
     #[rocket::async_test]
@@ -306,7 +372,197 @@ mod test {
             unreachable!()
         };
         assert_eq!(entitlements.len(), 1);
-        assert_eq!(entitlements[0].key, v0::EntitlementKey::UpcomingSubscription);
+        assert_eq!(
+            entitlements[0].key,
+            v0::EntitlementKey::UpcomingSubscription
+        );
         assert_eq!(entitlements[0].revision, 1);
+    }
+
+    #[rocket::async_test]
+    async fn entitlement_writes_return_their_own_previous_state() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+        let mut entitlement = Entitlement {
+            key: v0::EntitlementKey::UpcomingSubscription,
+            expires_at: in_days(30),
+            revision: 1,
+            source: "test".into(),
+            since: in_days(-100),
+            updated_at: Timestamp::now_utc(),
+        };
+        harness
+            .db
+            .set_user_entitlement(&user.id, &entitlement)
+            .await
+            .unwrap();
+
+        entitlement.expires_at = Timestamp::UNIX_EPOCH;
+        entitlement.revision = 2;
+        let (_, before_revoke) = harness
+            .db
+            .set_user_entitlement(&user.id, &entitlement)
+            .await
+            .unwrap();
+
+        entitlement.expires_at = in_days(60);
+        entitlement.revision = 3;
+        let (_, before_renewal) = harness
+            .db
+            .set_user_entitlement(&user.id, &entitlement)
+            .await
+            .unwrap();
+
+        // Read both snapshots after the renewal has already restored the badge.
+        assert_eq!(before_revoke.unwrap().entitlement_badges().await.len(), 1);
+        assert!(
+            before_renewal
+                .unwrap()
+                .entitlement_badges()
+                .await
+                .is_empty()
+        );
+        let (stored, previous) = harness
+            .db
+            .set_user_entitlement(&user.id, &entitlement)
+            .await
+            .unwrap();
+        assert_eq!(stored.revision, 3);
+        assert!(previous.is_none());
+    }
+
+    #[rocket::async_test]
+    async fn badge_change_emits_user_update() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+        let since = in_days(-100);
+
+        // Granting UpcomingSubscription emits UserUpdate on the public user topic
+        let mut user_events = PubSubTestHelper::new(&user.id).await;
+        let response = harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&v0::DataSetEntitlement {
+                expires_at: in_days(30),
+                revision: 1,
+                since,
+            })
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        let event = user_events
+            .wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id),
+            )
+            .await;
+        assert!(matches!(
+            event,
+            EventV1::UserUpdate {
+                ref id,
+                ref clear,
+                ..
+            } if id == &user.id && clear.is_empty()
+        ));
+
+        // Renewing with the same `since` does not change badges, so no UserUpdate is emitted
+        let mut renewal_events = PubSubTestHelper::new(&user.id).await;
+        let response = harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&v0::DataSetEntitlement {
+                expires_at: in_days(60),
+                revision: 2,
+                since,
+            })
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        let renewal = rocket::tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            renewal_events.wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id),
+            ),
+        )
+        .await;
+        assert!(renewal.is_err());
+
+        // Revoking UpcomingSubscription removes the badge and emits UserUpdate
+        let mut revoke_events = PubSubTestHelper::new(&user.id).await;
+        let response = harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&v0::DataSetEntitlement {
+                expires_at: Timestamp::UNIX_EPOCH,
+                revision: 3,
+                since,
+            })
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        revoke_events
+            .wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id),
+            )
+            .await;
+    }
+
+    #[rocket::async_test]
+    async fn non_badge_entitlement_and_bots_do_not_emit_user_update() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+        let (_, bot_user) = harness.new_bot(&user).await;
+
+        let mut user_events = PubSubTestHelper::new(&user.id).await;
+        let response = harness
+            .client
+            .put(format!(
+                "/internal/users/{}/entitlements/{}",
+                user.id,
+                v0::EntitlementKey::StoatStaff.id()
+            ))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(in_days(30), 1))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        let staff_event = rocket::tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            user_events.wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id),
+            ),
+        )
+        .await;
+        assert!(staff_event.is_err());
+
+        let mut bot_events = PubSubTestHelper::new(&bot_user.id).await;
+        let response = harness
+            .client
+            .put(route(&bot_user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(in_days(30), 1))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        let bot_event = rocket::tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            bot_events.wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &bot_user.id),
+            ),
+        )
+        .await;
+        assert!(bot_event.is_err());
     }
 }

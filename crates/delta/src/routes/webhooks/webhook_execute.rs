@@ -95,6 +95,7 @@ mod test {
                     content: Some(content),
                     nonce: None,
                     attachments: None,
+                    voice: None,
                     replies: None,
                     embeds: None,
                     masquerade: None,
