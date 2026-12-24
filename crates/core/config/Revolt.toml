@@ -94,6 +94,28 @@ call_ring_duration = 30
 # How long audit log entries last before being removed, in seconds
 expires_after = 2592000  # 30d
 
+[api.entitlements.issuers]
+# Services allowed to set user entitlements through the internal API,
+# each mapped to all the secrets it may authenticate with.
+# Leave empty to disable the entitlements API.
+#
+# billing = ["secret"]
+
+[api.entitlements]
+# Topic exchange to publish account lifecycle events (email changed,
+# disabled, deletion scheduled, deleted, suspended) to, as JSON with routing
+# keys `account.<event>`. Intended for entitlements issuers.
+# Leave empty to not publish.
+#
+# account_events_exchange = "revolt.accounts"
+
+# Entitlement keys (ULIDs) to grant every user, without expiry. Stored
+# entitlements in the database for these keys still take precedence for
+# data, but will be granted on API level regardless.
+# Leave empty to grant nothing.
+#
+# grant_to_everyone = []
+
 [api.livekit.nodes]
 
 [api.users]
@@ -116,6 +138,7 @@ bots = [10, 10]
 auth = [15, 10]
 "auth/delete" = [10, 5]
 swagger = [30, 30]
+internal = [255, 10]
 "safety/report" = [3, 15]
 
 # Example config for a ratelimit override. Any user with the ratelimit key corresponding to this will have its ratelimits elevated to this.
@@ -178,6 +201,8 @@ topic = "chat.revolt.app"
 
 [january]
 blocked_domains = []
+# Base URLs of InstaFix-compatible fallback embed proxies for Instagram links, tried in order (set to [] to disable)
+instagram_embed_proxies = ["https://eeinstagram.com", "https://uuinstagram.com"]
 
 [files]
 # Encryption key for stored files
@@ -270,9 +295,9 @@ server_channels = 200
 # How many hours since creation a user is considered new
 new_user_hours = 72
 
-# Maximum permissible body size in bytes for uploads
-# (should be greater than any one file upload limit)
-body_limit_size = 20_000_000
+# Ceiling on upload request size, in bytes. Each user's file_upload_size_limit
+# applies below this, so set it at least as high as the largest tier limit.
+body_limit_size = 100_000_000
 
 # If any userids are entered here, only those users will be able to create servers.
 # Leave empty to allow all users to create servers
@@ -280,6 +305,9 @@ restrict_server_creation = []
 
 # Number of days after creation before an invite expires
 max_invite_duration_days = 30
+
+# Servers with more members than this won't get all message push notifications
+all_messages_notifications_max_server_size = 1_000
 
 [features.limits.new_user]
 # Limits imposed on new users
@@ -358,6 +386,17 @@ backgrounds = 6_000_000
 icons = 2_500_000
 banners = 6_000_000
 emojis = 500_000
+
+# Limits for entitlement holders, keyed by entitlement ULID.
+# Missing fields fall back to new_user or default, by account age.
+# A user with several entitlements gets the most generous value.
+#
+# [features.limits.entitlement.01M4RAYY7V89HXNNNJNN7003CE]
+# message_length = 4000
+#
+# [features.limits.entitlement.01M4RAYY7V89HXNNNJNN7003CE.file_upload_size_limit]
+# attachments = 50_000_000
+# backgrounds = 12_000_000
 
 [features.advanced]
 # The max amount of messages the rabbitmq provider/db mention adder job will delay for before forcing handling of a channel.

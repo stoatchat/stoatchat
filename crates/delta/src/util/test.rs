@@ -50,6 +50,11 @@ impl TestHarness {
             .collect()
     }
 
+    /// Emails are uniquely indexed in the shared test database
+    pub fn rand_email(domain: &str) -> String {
+        format!("{}@{domain}", TestHarness::rand_string().to_lowercase())
+    }
+
     pub async fn new_user(&self) -> (Account, Session, User) {
         let user = User::create(&self.db, TestHarness::rand_string(), None, None)
             .await
@@ -155,17 +160,19 @@ impl TestHarness {
         let channel = &channels[0];
         let message = Message::create_from_api(
             &self.db,
-            None,
+            &self.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Test message".to_string()),
                 nonce: None,
                 attachments: None,
+                voice: None,
                 replies: None,
                 embeds: None,
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&self.db, Some(user)).await),
             Some(user.clone().into(&self.db, Some(user)).await),
@@ -259,7 +266,7 @@ impl TestHarness {
         panic!("Email not found.")
     }
 
-    pub async fn new_bot(&self, user: &User,) -> (Bot, User) {
+    pub async fn new_bot(&self, user: &User) -> (Bot, User) {
         let (bot, bot_user) = Bot::create(&self.db, TestHarness::rand_string(), user, None)
             .await
             .expect("`Bot`");
@@ -279,7 +286,10 @@ impl TestHarness {
             nsfw: false,
         };
 
-        emoji.create(&self.db).await.expect("Failed to create emoji");
+        emoji
+            .create(&self.db)
+            .await
+            .expect("Failed to create emoji");
         emoji
     }
 }

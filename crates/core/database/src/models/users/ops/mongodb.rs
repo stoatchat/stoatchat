@@ -1,11 +1,12 @@
 use ::mongodb::options::{Collation, CollationStrength, FindOneOptions, FindOptions};
+use bson::to_bson;
 use futures::StreamExt;
 use revolt_result::Result;
 
 use crate::DocumentId;
 use crate::IntoDocumentPath;
 use crate::MongoDb;
-use crate::{FieldsUser, PartialUser, RelationshipStatus, User};
+use crate::{Entitlement, FieldsUser, PartialUser, RelationshipStatus, User};
 
 use super::AbstractUsers;
 
@@ -301,6 +302,72 @@ impl AbstractUsers for MongoDb {
             .await
             .map(|_| ())
             .map_err(|_| create_database_error!("update_one", COL))
+    }
+
+    /// Set an entitlement on a user, replacing any entry with the same key
+    async fn set_user_entitlement(
+        &self,
+        id: &str,
+        entitlement: &Entitlement,
+    ) -> Result<(Entitlement, Option<User>)> {
+        let key = to_bson(&entitlement.key)
+            .map_err(|_| create_database_error!("to_bson", "entitlement"))?;
+        let value =
+            to_bson(entitlement).map_err(|_| create_database_error!("to_bson", "entitlement"))?;
+
+        // Only match if no entry for this key from the same issuer has an equal or
+        // newer revision, so the check and the write happen in one atomic update.
+        // Revisions are per issuer, so a different issuer always replaces the entry.
+        let previous = self
+            .col::<User>(COL)
+            .find_one_and_update(
+                doc! {
+                    "_id": id,
+                    "entitlements": {
+                        "$not": {
+                            "$elemMatch": {
+                                "key": &key,
+                                "source": &entitlement.source,
+                                "revision": { "$gte": entitlement.revision }
+                            }
+                        }
+                    }
+                },
+                vec![doc! {
+                    "$set": {
+                        "entitlements": {
+                            "$concatArrays": [
+                                {
+                                    "$filter": {
+                                        "input": { "$ifNull": [ "$entitlements", [] ] },
+                                        "cond": { "$ne": [ "$$this.key", &key ] }
+                                    }
+                                },
+                                [ value ]
+                            ]
+                        }
+                    }
+                }],
+            )
+            .return_document(mongodb::options::ReturnDocument::Before)
+            .await
+            .map_err(|_| create_database_error!("find_one_and_update", COL))?;
+
+        if let Some(previous) = previous {
+            return Ok((entitlement.clone(), Some(previous)));
+        }
+
+        // Either the user does not exist or the stored revision is newer
+        self.fetch_user(id)
+            .await?
+            .entitlements
+            .and_then(|entitlements| {
+                entitlements
+                    .into_iter()
+                    .find(|existing| existing.key == entitlement.key)
+            })
+            .map(|stored| (stored, None))
+            .ok_or_else(|| create_database_error!("find_one_and_update", COL))
     }
 
     /// Delete a user by their id

@@ -6,6 +6,7 @@ mod block_user;
 mod change_username;
 mod edit_user;
 mod fetch_dms;
+mod fetch_entitlements;
 mod fetch_profile;
 mod fetch_self;
 mod fetch_user;
@@ -21,6 +22,7 @@ pub fn routes() -> (Vec<Route>, OpenApi) {
     openapi_get_routes_spec![
         // User Information
         fetch_self::fetch,
+        fetch_entitlements::fetch_entitlements,
         fetch_user::fetch,
         fetch_user_flags::fetch_user_flags,
         edit_user::edit,

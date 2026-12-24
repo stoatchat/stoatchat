@@ -1,6 +1,6 @@
 use revolt_result::Result;
 
-use crate::{Channel, FieldsUser, MemberCompositeKey, PartialUser, RelationshipStatus, User};
+use crate::{Channel, Entitlement, FieldsUser, MemberCompositeKey, PartialUser, RelationshipStatus, User};
 use crate::{ReferenceDb, Relationship};
 
 use super::AbstractUsers;
@@ -68,17 +68,20 @@ impl AbstractUsers for ReferenceDb {
     /// Fetch ids of users that both users are friends with
     async fn fetch_mutual_user_ids(&self, user_a: &str, user_b: &str) -> Result<Vec<String>> {
         let users = self.users.lock().await;
-        let is_friend = |user: &User, id: &str| {
-            user.relations.as_ref().is_some_and(|relations| {
-                relations
-                    .iter()
-                    .any(|r| r.id == id && r.status == RelationshipStatus::Friend)
-            })
-        };
-
         Ok(users
             .values()
-            .filter(|user| is_friend(user, user_a) && is_friend(user, user_b))
+            .filter(|user| {
+                let Some(relations) = &user.relations else {
+                    return false;
+                };
+                let has_a = relations
+                    .iter()
+                    .any(|r| r.id == user_a && r.status == RelationshipStatus::Friend);
+                let has_b = relations
+                    .iter()
+                    .any(|r| r.id == user_b && r.status == RelationshipStatus::Friend);
+                has_a && has_b
+            })
             .map(|user| user.id.clone())
             .collect())
     }
@@ -89,8 +92,8 @@ impl AbstractUsers for ReferenceDb {
         Ok(channels
             .values()
             .filter_map(|channel| match channel {
-                Channel::DirectMessage { id, recipients, .. }
-                | Channel::Group { id, recipients, .. }
+                Channel::Group { id, recipients, .. }
+                | Channel::DirectMessage { id, recipients, .. }
                     if recipients.iter().any(|r| r == user_a)
                         && recipients.iter().any(|r| r == user_b) =>
                 {
@@ -103,15 +106,15 @@ impl AbstractUsers for ReferenceDb {
 
     /// Fetch ids of servers that both users share
     async fn fetch_mutual_server_ids(&self, user_a: &str, user_b: &str) -> Result<Vec<String>> {
-        let members = self.server_members.lock().await;
-        Ok(members
+        let server_members = self.server_members.lock().await;
+        Ok(server_members
             .keys()
-            .filter(|key| key.user == user_a)
             .filter(|key| {
-                members.contains_key(&MemberCompositeKey {
-                    server: key.server.clone(),
-                    user: user_b.to_string(),
-                })
+                key.user == user_a
+                    && server_members.contains_key(&MemberCompositeKey {
+                        server: key.server.clone(),
+                        user: user_b.to_string(),
+                    })
             })
             .map(|key| key.server.clone())
             .collect())
@@ -183,6 +186,34 @@ impl AbstractUsers for ReferenceDb {
         }
 
         Ok(())
+    }
+
+    /// Set an entitlement on a user, replacing any entry with the same key
+    async fn set_user_entitlement(
+        &self,
+        id: &str,
+        entitlement: &Entitlement,
+    ) -> Result<(Entitlement, Option<User>)> {
+        let mut users = self.users.lock().await;
+        let user = users.get_mut(id).ok_or_else(|| create_error!(NotFound))?;
+
+        if let Some(existing) = user
+            .entitlements
+            .iter()
+            .flatten()
+            .find(|existing| existing.key == entitlement.key)
+            && existing.source == entitlement.source
+            && existing.revision >= entitlement.revision
+        {
+            return Ok((existing.clone(), None));
+        }
+
+        let previous = user.clone();
+        let entitlements = user.entitlements.get_or_insert_with(Vec::new);
+        entitlements.retain(|existing| existing.key != entitlement.key);
+        entitlements.push(entitlement.clone());
+
+        Ok((entitlement.clone(), Some(previous)))
     }
 
     /// Delete a user by their id

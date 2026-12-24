@@ -2,7 +2,7 @@ use revolt_database::{
     AMQP, AuditLogEntryAction, Channel, Database, PartialMessage, SystemMessage, User,
     util::{permissions::DatabasePermissionQuery, reference::Reference},
 };
-use revolt_models::v0::MessageAuthor;
+use revolt_models::v0::SYSTEM_USER_ID;
 use revolt_permissions::{ChannelPermission, calculate_channel_permissions};
 use revolt_result::{Result, create_error};
 use rocket::State;
@@ -33,7 +33,7 @@ pub async fn message_pin(
                 .throw_if_lacking_channel_permission(ChannelPermission::ManageMessages)?;
         }
         Channel::DirectMessage { recipients, .. } => {
-            if !recipients.contains(&user.id) {
+            if !recipients.contains(&user.id) || recipients.iter().any(|id| id == SYSTEM_USER_ID) {
                 return Err(create_error!(MissingPermission {
                     permission: "ManageMessages".to_string()
                 }));
@@ -70,18 +70,7 @@ pub async fn message_pin(
         by: user.id.clone(),
     }
     .into_message(channel.id().to_string())
-    .send(
-        db,
-        Some(amqp),
-        MessageAuthor::System {
-            username: &user.username,
-            avatar: user.avatar.as_ref().map(|file| file.id.as_ref()),
-        },
-        None,
-        None,
-        &channel,
-        false,
-    )
+    .send(db, amqp, None, None, &channel, false)
     .await?;
 
     if let Some(server_id) = channel.server() {
@@ -140,17 +129,19 @@ mod test {
 
         let message = Message::create_from_api(
             &harness.db,
-            None,
+            &harness.amqp,
             channel.clone(),
             v0::DataMessageSend {
                 content: Some("Test message".to_string()),
                 nonce: None,
                 attachments: None,
+                voice: None,
                 replies: None,
                 embeds: None,
                 masquerade: None,
                 interactions: None,
                 flags: None,
+                auto_ack: false,
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),

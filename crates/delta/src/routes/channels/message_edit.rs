@@ -62,6 +62,12 @@ pub async fn edit(
         return Err(create_error!(CannotEditMessage));
     }
 
+    if message.voice.is_some() && edit.content.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(create_error!(FailedValidation {
+            error: "Content is not permitted in voice messages".to_string()
+        }));
+    }
+
     message.edited = Some(Timestamp::now_utc());
     let mut partial = PartialMessage {
         edited: message.edited,
@@ -73,42 +79,41 @@ pub async fn edit(
         partial.content = Some(content.clone());
     }
 
-    // 2. Clear any auto generated embeds
-    let mut new_embeds: Vec<Embed> = vec![];
-    if let Some(embeds) = &message.embeds {
-        for embed in embeds {
-            if let Embed::Text(embed) = embed {
-                new_embeds.push(Embed::Text(embed.clone()))
+    if message.voice.is_none() {
+        // 2. Clear any auto generated embeds
+        let mut new_embeds: Vec<Embed> = vec![];
+        if let Some(embeds) = &message.embeds {
+            for embed in embeds {
+                if let Embed::Text(embed) = embed {
+                    new_embeds.push(Embed::Text(embed.clone()))
+                }
             }
         }
-    }
 
-    // 3. Replace if we are given new embeds
-    if let Some(embeds) = edit.embeds {
-        // Ensure we have permissions to send embeds
-        permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
+        // 3. Replace if we are given new embeds
+        if let Some(embeds) = edit.embeds {
+            // Ensure we have permissions to send embeds
+            permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
 
-        new_embeds.clear();
+            new_embeds.clear();
 
-        for embed in embeds {
-            new_embeds.push(message.create_embed(db, embed).await?);
+            for embed in embeds {
+                new_embeds.push(message.create_embed(db, embed).await?);
+            }
         }
-    }
 
-    partial.embeds = Some(new_embeds);
+        partial.embeds = Some(new_embeds);
+    }
 
     message.update(db, partial, vec![]).await?;
 
     // Queue up a task for processing embeds if the we have sufficient permissions
-    if permissions.has_channel_permission(ChannelPermission::SendEmbeds) {
-        if let Some(content) = edit.content {
-            tasks::process_embeds::queue(
-                message.channel.to_string(),
-                message.id.to_string(),
-                content,
-            )
+    if message.voice.is_none()
+        && permissions.has_channel_permission(ChannelPermission::SendEmbeds)
+        && let Some(content) = edit.content
+    {
+        tasks::process_embeds::queue(message.channel.to_string(), message.id.to_string(), content)
             .await;
-        }
     }
 
     Ok(Json(message.into_model(None, None)))

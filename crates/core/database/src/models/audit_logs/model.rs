@@ -273,3 +273,67 @@ impl AuditLogEntry {
         Ok((users, members))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use iso8601_timestamp::{Duration, Timestamp};
+    use lapin::{options::ExchangeDeclareOptions, types::FieldTable, ExchangeKind};
+    use ulid::Ulid;
+
+    use crate::{AuditLogEntry, AuditLogEntryAction, AuditLogQuery};
+
+    #[tokio::test]
+    async fn paging_does_not_skip_entries() {
+        database_test!(|db| async move {
+            let server = Ulid::new().to_string();
+            let user = Ulid::new().to_string();
+
+            // Oldest to newest
+            let ids: Vec<String> = (1..=120)
+                .map(|time| Ulid::from_parts(time, rand::random()).to_string())
+                .collect();
+
+            for id in &ids {
+                db.insert_audit_log_entry(&AuditLogEntry {
+                    id: id.clone(),
+                    expires_at: Timestamp::now_utc() + Duration::days(1),
+                    server: server.clone(),
+                    reason: None,
+                    user: user.clone(),
+                    target: None,
+                    action: AuditLogEntryAction::MemberKick { user: user.clone() },
+                })
+                .await
+                .unwrap();
+            }
+
+            // before, after, then the ids we should get back
+            for (before, after, expected) in [
+                (None, None, 70..120),
+                (Some(100), None, 50..100),
+                (None, Some(9), 10..60),
+                (None, Some(99), 100..120),
+                (Some(110), Some(9), 60..110),
+            ] {
+                let logs = db
+                    .get_server_audit_logs(
+                        &server,
+                        AuditLogQuery {
+                            user: None,
+                            target: None,
+                            r#type: None,
+                            before: before.map(|i: usize| ids[i].clone()),
+                            after: after.map(|i: usize| ids[i].clone()),
+                            limit: 50,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                let found: Vec<&String> = logs.iter().map(|entry| &entry.id).collect();
+                let expected: Vec<&String> = ids[expected].iter().rev().collect();
+                assert_eq!(found, expected);
+            }
+        });
+    }
+}

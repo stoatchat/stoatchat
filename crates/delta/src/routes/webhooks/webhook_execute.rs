@@ -57,7 +57,7 @@ pub async fn webhook_execute(
     Ok(Json(
         Message::create_from_api(
             db,
-            Some(amqp),
+            amqp,
             channel,
             data,
             v0::MessageAuthor::Webhook(&webhook.into()),
@@ -95,11 +95,13 @@ mod test {
                     content: Some(content),
                     nonce: None,
                     attachments: None,
+                    voice: None,
                     replies: None,
                     embeds: None,
                     masquerade: None,
                     interactions: None,
                     flags: None,
+                    auto_ack: false,
                 })
                 .to_string(),
             )

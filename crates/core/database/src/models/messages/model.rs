@@ -1,12 +1,12 @@
 use indexmap::{IndexMap, IndexSet};
 use iso8601_timestamp::Timestamp;
-use revolt_config::{FeaturesLimits, config};
+use revolt_config::{FeaturesLimits, capture_error, config};
 use revolt_models::v0::{
     self, BulkMessageResponse, DataMessageSend, Embed, MessageAuthor, MessageFlags, MessageSort,
-    MessageWebhook, PushNotification, ReplyIntent, SendableEmbed, Text,
+    MessageWebhook, ReplyIntent, SYSTEM_USER_ID, SendableEmbed, Text,
 };
 use revolt_permissions::{ChannelPermission, PermissionValue, calculate_channel_permissions};
-use revolt_result::{ErrorType, Result};
+use revolt_result::{ErrorType, Result, ToRevoltError};
 use std::str::FromStr;
 use std::time::SystemTime;
 use std::{collections::HashSet, hash::RandomState};
@@ -23,7 +23,18 @@ use crate::{
 };
 
 #[cfg(feature = "tasks")]
-use crate::tasks::{self, ack::AckEvent};
+use crate::tasks;
+
+/// Content types accepted as the audio attachment of a voice message
+pub const VOICE_MESSAGE_FILETYPES: &[&str] = &[
+    "audio/ogg",
+    "audio/opus",
+    "audio/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/m4a",
+];
 
 auto_derived_partial!(
     /// Message
@@ -50,6 +61,9 @@ auto_derived_partial!(
         /// Array of attachments
         #[serde(skip_serializing_if = "Option::is_none")]
         pub attachments: Option<Vec<File>>,
+        /// Voice message data
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub voice: Option<VoiceMessage>,
         /// Time at which this message was last edited
         #[serde(skip_serializing_if = "Option::is_none")]
         pub edited: Option<Timestamp>,
@@ -120,6 +134,10 @@ auto_derived!(
             by: String,
             finished_at: Option<Timestamp>,
         },
+    }
+
+    pub struct VoiceMessage {
+        pub preview: Vec<u8>,
     }
 
     /// Name and / or avatar override information
@@ -253,6 +271,7 @@ impl Default for Message {
             embeds: None,
             mentions: None,
             role_mentions: None,
+            voice: None,
             replies: None,
             reactions: Default::default(),
             interactions: Default::default(),
@@ -269,7 +288,7 @@ impl Message {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_api(
         db: &Database,
-        amqp: Option<&AMQP>,
+        amqp: &AMQP,
         channel: Channel,
         data: DataMessageSend,
         author: MessageAuthor<'_>,
@@ -301,7 +320,34 @@ impl Message {
             return Err(create_error!(EmptyMessage));
         }
 
-        let allow_mass_mentions = allow_mentions && config.features.mass_mentions_enabled;
+        if data.voice.is_some() {
+            if data
+                .attachments
+                .as_ref()
+                .is_none_or(|v| v.is_empty() || v.len() > 1)
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "A voice message must have exactly one attached audio file".to_string()
+                }));
+            } else if user.as_ref().is_none_or(|u| u.bot.is_some()) {
+                return Err(create_error!(IsBot));
+            } else if data.content.as_ref().is_some_and(|c| !c.is_empty()) {
+                return Err(create_error!(FailedValidation {
+                    error: "Content is not permitted in voice messages".to_string()
+                }));
+            } else if data
+                .embeds
+                .as_ref()
+                .is_some_and(|embeds| !embeds.is_empty())
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "Embeds are not permitted in voice messages".to_string()
+                }));
+            }
+        }
+
+        let allow_mass_mentions =
+            allow_mentions && config.features.mass_mentions_enabled && data.voice.is_none();
 
         let mut mentions_everyone = false;
         let mut mentions_online = false;
@@ -328,6 +374,11 @@ impl Message {
 
             if mentions_everyone && mentions_online {
                 return Err(create_error!(InvalidFlagValue));
+            } else if (mentions_everyone || mentions_online) && !allow_mass_mentions {
+                // Explicit rejection, don't allow invalid flags through
+                return Err(create_error!(FailedValidation {
+                    error: "Mass mentions are not permitted for this request".to_string()
+                }));
             }
         }
 
@@ -354,7 +405,7 @@ impl Message {
         let (author_id, webhook) = match &author {
             MessageAuthor::User(user) => (user.id.clone(), None),
             MessageAuthor::Webhook(webhook) => (webhook.id.clone(), Some((*webhook).clone())),
-            MessageAuthor::System { .. } => ("00000000000000000000000000".to_string(), None),
+            MessageAuthor::System { .. } => (SYSTEM_USER_ID.to_string(), None),
         };
 
         // Start constructing the message
@@ -408,9 +459,10 @@ impl Message {
         }
 
         // Validate the user can perform a mass mention
-        if !config.features.mass_mentions_enabled
+        if !allow_mass_mentions
             && (mentions_everyone || mentions_online || !role_mentions.is_empty())
         {
+            // Implicit clean, allow content through without triggering
             mentions_everyone = false;
             mentions_online = false;
             role_mentions.clear();
@@ -615,8 +667,20 @@ impl Message {
         }
 
         for attachment_id in data.attachments.as_deref().unwrap_or_default() {
-            attachments
-                .push(File::use_attachment(db, attachment_id, &message_id, author.id()).await?);
+            let file = File::use_attachment(db, attachment_id, &message_id, author.id()).await?;
+            if data.voice.is_some()
+                && !VOICE_MESSAGE_FILETYPES.contains(&file.content_type.as_str())
+            {
+                db.mark_attachment_as_deleted(&file.id).await?;
+                return Err(create_error!(FailedValidation {
+                    error: format!(
+                        "Voice message attachment type must be one of {}, not {}",
+                        VOICE_MESSAGE_FILETYPES.join(", "),
+                        file.content_type
+                    )
+                }));
+            }
+            attachments.push(file);
         }
 
         if !attachments.is_empty() {
@@ -634,9 +698,18 @@ impl Message {
         // Pass-through nonce value for clients
         message.nonce = Some(idempotency.into_key());
 
+        message.voice = data.voice.map(Into::into);
+
         // Send the message
         message
-            .send(db, amqp, author, user, member, &channel, generate_embeds)
+            .send(
+                db,
+                amqp,
+                user,
+                member,
+                &channel,
+                generate_embeds && message.voice.is_none(),
+            )
             .await?;
 
         Ok(message)
@@ -650,9 +723,6 @@ impl Message {
         member: Option<v0::Member>,
         is_dm: bool,
         generate_embeds: bool,
-        // This determines if this function should queue the mentions task or if somewhere else will.
-        // If this is true, you MUST call tasks::ack::queue yourself.
-        mentions_elsewhere: bool,
     ) -> Result<()> {
         db.insert_message(self).await?;
 
@@ -665,48 +735,25 @@ impl Message {
         #[cfg(feature = "tasks")]
         tasks::last_message_id::queue(self.channel.to_string(), self.id.to_string(), is_dm).await;
 
-        // Add mentions for affected users
-        #[cfg(feature = "tasks")]
-        if !mentions_elsewhere {
-            if let Some(mentions) = &self.mentions {
-                tasks::ack::queue_message(
-                    self.channel.to_string(),
-                    AckEvent::ProcessMessage {
-                        messages: vec![(
-                            None,
-                            self.clone(),
-                            mentions.clone(),
-                            self.has_suppressed_notifications(),
-                        )],
-                    },
-                )
-                .await;
-            }
-        }
-
         // Generate embeds
         #[cfg(feature = "tasks")]
-        if generate_embeds {
-            if let Some(content) = &self.content {
-                tasks::process_embeds::queue(
-                    self.channel.to_string(),
-                    self.id.to_string(),
-                    content.clone(),
-                )
-                .await;
-            }
+        if generate_embeds && let Some(content) = &self.content {
+            tasks::process_embeds::queue(
+                self.channel.to_string(),
+                self.id.to_string(),
+                content.clone(),
+            )
+            .await;
         }
 
         Ok(())
     }
 
     /// Send a message
-    #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &mut self,
         db: &Database,
-        _amqp: Option<&AMQP>, // this is optional mostly for tests.
-        author: MessageAuthor<'_>,
+        amqp: &AMQP,
         user: Option<v0::User>,
         member: Option<v0::Member>,
         channel: &Channel,
@@ -718,52 +765,12 @@ impl Message {
             member.clone(),
             matches!(channel, Channel::DirectMessage { .. }),
             generate_embeds,
-            true,
         )
         .await?;
 
-        let is_dm_or_group = matches!(
-            channel,
-            Channel::DirectMessage { .. } | Channel::Group { .. }
-        );
-
-        if !self.has_suppressed_notifications()
-            && (is_dm_or_group || self.mentions.is_some() || self.contains_mass_push_mention())
-        {
-            // send Push notifications
-            #[cfg(feature = "tasks")]
-            tasks::ack::queue_message(
-                self.channel.to_string(),
-                AckEvent::ProcessMessage {
-                    messages: vec![(
-                        Some(
-                            PushNotification::from(
-                                self.clone().into_model(user, member),
-                                Some(author.clone()),
-                                channel.to_owned().into(),
-                            )
-                            .await,
-                        ),
-                        self.clone(),
-                        match channel {
-                            Channel::DirectMessage { recipients, .. }
-                            | Channel::Group { recipients, .. } => recipients
-                                .iter()
-                                .filter(|uid| *uid != author.id())
-                                .cloned()
-                                .collect(),
-                            Channel::TextChannel { .. } => {
-                                self.mentions.clone().unwrap_or_default()
-                            }
-                            _ => vec![],
-                        },
-                        false, // branch already dictates this
-                    )],
-                },
-            )
-            .await;
+        if let Err(e) = amqp.message_sent(self, channel).await {
+            capture_error(&e);
         }
-
         Ok(())
     }
 
@@ -1271,7 +1278,7 @@ impl SystemMessage {
         Message {
             id: Ulid::new().to_string(),
             channel,
-            author: "00000000000000000000000000".to_string(),
+            author: SYSTEM_USER_ID.to_string(),
             system: Some(self),
 
             ..Default::default()
