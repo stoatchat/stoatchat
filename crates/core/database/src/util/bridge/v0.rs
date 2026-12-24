@@ -531,6 +531,7 @@ impl crate::Message {
             attachments: self
                 .attachments
                 .map(|v| v.into_iter().map(|f| f.into()).collect()),
+            voice: self.voice.map(Into::into),
             edited: self.edited,
             embeds: self.embeds,
             mentions: self.mentions,
@@ -560,6 +561,7 @@ impl From<crate::PartialMessage> for PartialMessage {
             attachments: value
                 .attachments
                 .map(|v| v.into_iter().map(|f| f.into()).collect()),
+            voice: value.voice.map(Into::into),
             edited: value.edited,
             embeds: value.embeds,
             mentions: value.mentions,
@@ -619,6 +621,22 @@ impl From<Interactions> for crate::Interactions {
                 .reactions
                 .map(|reactions| reactions.into_iter().collect()),
             restrict_reactions: value.restrict_reactions,
+        }
+    }
+}
+
+impl From<VoiceMessage> for crate::VoiceMessage {
+    fn from(value: VoiceMessage) -> Self {
+        crate::VoiceMessage {
+            preview: value.preview,
+        }
+    }
+}
+
+impl From<crate::VoiceMessage> for VoiceMessage {
+    fn from(value: crate::VoiceMessage) -> Self {
+        VoiceMessage {
+            preview: value.preview,
         }
     }
 }
