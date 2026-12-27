@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::traced_run;
 
-pub async fn task(db: Database) -> Result<()> {
+pub async fn task(db: Database, _: revolt_database::AMQP) -> Result<()> {
     loop {
         traced_run("prune_mfa_tickets", async {
             let count = db.delete_expired_tickets().await?;
