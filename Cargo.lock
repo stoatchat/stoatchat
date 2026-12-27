@@ -7157,7 +7157,7 @@ dependencies = [
 [[package]]
 name = "redis"
 version = "0.23.3"
-source = "git+https://github.com/revoltchat/redis-rs?rev=523b2937367e17bd0073722bf6e23d06042cb4e4#523b2937367e17bd0073722bf6e23d06042cb4e4"
+source = "git+https://github.com/revoltchat/redis-rs?rev=8e0d73df46464d5febf5fc957c85eaee0ca6a77c#8e0d73df46464d5febf5fc957c85eaee0ca6a77c"
 dependencies = [
  "async-trait",
  "bytes",
