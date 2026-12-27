@@ -77,5 +77,6 @@ async fn main() {
         cron_task_wrapper("delete_accounts", delete_accounts::task, db.clone(), amqp.clone()),
         cron_task_wrapper("acks", acks::task, db.clone(), amqp.clone()),
         cron_task_wrapper("delete_expired_invites", delete_expired_invites::task, db.clone(), amqp.clone()),
+        cron_task_wrapper("prune_mfa_tickets", prune_mfa_tickets::task, db.clone(), amqp.clone()),
     );
 }

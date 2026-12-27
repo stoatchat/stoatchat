@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::time::SystemTime;
 use std::{collections::HashSet, hash::RandomState};
 use ulid::Ulid;
+use unicode_segmentation::UnicodeSegmentation;
 use validator::Validate;
 
 use crate::{
@@ -24,6 +25,17 @@ use crate::{
 
 #[cfg(feature = "tasks")]
 use crate::tasks;
+
+/// Content types accepted as the audio attachment of a voice message
+pub const VOICE_MESSAGE_FILETYPES: &[&str] = &[
+    "audio/ogg",
+    "audio/opus",
+    "audio/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/m4a",
+];
 
 auto_derived_partial!(
     /// Message
@@ -50,6 +62,9 @@ auto_derived_partial!(
         /// Array of attachments
         #[serde(skip_serializing_if = "Option::is_none")]
         pub attachments: Option<Vec<File>>,
+        /// Voice message data
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub voice: Option<VoiceMessage>,
         /// Time at which this message was last edited
         #[serde(skip_serializing_if = "Option::is_none")]
         pub edited: Option<Timestamp>,
@@ -120,6 +135,10 @@ auto_derived!(
             by: String,
             finished_at: Option<Timestamp>,
         },
+    }
+
+    pub struct VoiceMessage {
+        pub preview: Vec<u8>,
     }
 
     /// Name and / or avatar override information
@@ -253,6 +272,7 @@ impl Default for Message {
             embeds: None,
             mentions: None,
             role_mentions: None,
+            voice: None,
             replies: None,
             reactions: Default::default(),
             interactions: Default::default(),
@@ -301,7 +321,34 @@ impl Message {
             return Err(create_error!(EmptyMessage));
         }
 
-        let allow_mass_mentions = allow_mentions && config.features.mass_mentions_enabled;
+        if data.voice.is_some() {
+            if data
+                .attachments
+                .as_ref()
+                .is_none_or(|v| v.is_empty() || v.len() > 1)
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "A voice message must have exactly one attached audio file".to_string()
+                }));
+            } else if user.as_ref().is_none_or(|u| u.bot.is_some()) {
+                return Err(create_error!(IsBot));
+            } else if data.content.as_ref().is_some_and(|c| !c.is_empty()) {
+                return Err(create_error!(FailedValidation {
+                    error: "Content is not permitted in voice messages".to_string()
+                }));
+            } else if data
+                .embeds
+                .as_ref()
+                .is_some_and(|embeds| !embeds.is_empty())
+            {
+                return Err(create_error!(FailedValidation {
+                    error: "Embeds are not permitted in voice messages".to_string()
+                }));
+            }
+        }
+
+        let allow_mass_mentions =
+            allow_mentions && config.features.mass_mentions_enabled && data.voice.is_none();
 
         let mut mentions_everyone = false;
         let mut mentions_online = false;
@@ -328,6 +375,11 @@ impl Message {
 
             if mentions_everyone && mentions_online {
                 return Err(create_error!(InvalidFlagValue));
+            } else if (mentions_everyone || mentions_online) && !allow_mass_mentions {
+                // Explicit rejection, don't allow invalid flags through
+                return Err(create_error!(FailedValidation {
+                    error: "Mass mentions are not permitted for this request".to_string()
+                }));
             }
         }
 
@@ -408,9 +460,10 @@ impl Message {
         }
 
         // Validate the user can perform a mass mention
-        if !config.features.mass_mentions_enabled
+        if !allow_mass_mentions
             && (mentions_everyone || mentions_online || !role_mentions.is_empty())
         {
+            // Implicit clean, allow content through without triggering
             mentions_everyone = false;
             mentions_online = false;
             role_mentions.clear();
@@ -615,8 +668,20 @@ impl Message {
         }
 
         for attachment_id in data.attachments.as_deref().unwrap_or_default() {
-            attachments
-                .push(File::use_attachment(db, attachment_id, &message_id, author.id()).await?);
+            let file = File::use_attachment(db, attachment_id, &message_id, author.id()).await?;
+            if data.voice.is_some()
+                && !VOICE_MESSAGE_FILETYPES.contains(&file.content_type.as_str())
+            {
+                db.mark_attachment_as_deleted(&file.id).await?;
+                return Err(create_error!(FailedValidation {
+                    error: format!(
+                        "Voice message attachment type must be one of {}, not {}",
+                        VOICE_MESSAGE_FILETYPES.join(", "),
+                        file.content_type
+                    )
+                }));
+            }
+            attachments.push(file);
         }
 
         if !attachments.is_empty() {
@@ -634,9 +699,18 @@ impl Message {
         // Pass-through nonce value for clients
         message.nonce = Some(idempotency.into_key());
 
+        message.voice = data.voice.map(Into::into);
+
         // Send the message
         message
-            .send(db, amqp, user, member, &channel, generate_embeds)
+            .send(
+                db,
+                amqp,
+                user,
+                member,
+                &channel,
+                generate_embeds && message.voice.is_none(),
+            )
             .await?;
 
         Ok(message)
@@ -1015,24 +1089,50 @@ impl Message {
         db.add_reaction(&self.id, emoji, &user.id).await
     }
 
-    /// Validate the sum of content of a message is under threshold
+    /// Validate the sum of content of a message is under threshold.
+    ///
+    /// This checks the graphemes of the contents,
+    /// but also limits the chars to 1.2x the max_length (to prevent zalgo spam)
     pub fn validate_sum(
         content: &Option<String>,
         embeds: &[SendableEmbed],
         max_length: usize,
     ) -> Result<()> {
-        let mut running_total = 0;
+        let mut byte_total = 0;
+        // Calculating graphemes can be quite slow, so we do a sanity check of the byte count beforehand.
+        // It quickly accepts most ASCII messages and rejects anything that wouldn't fall within the limits with grapheme calculations
+
         if let Some(content) = content {
-            running_total += content.len();
+            byte_total += content.len();
         }
 
         for embed in embeds {
             if let Some(desc) = &embed.description {
-                running_total += desc.len();
+                byte_total += desc.len()
             }
         }
 
-        if running_total <= max_length {
+        if byte_total <= max_length {
+            return Ok(());
+        } else if byte_total as f64 > 1.2 * 4 as f64 * max_length as f64 {
+            return Err(create_error!(PayloadTooLarge));
+        }
+
+        let mut running_total = 0;
+        let mut running_chars_total = 0;
+        if let Some(content) = content {
+            running_chars_total += content.chars().count();
+            running_total += content.graphemes(true).count();
+        }
+
+        for embed in embeds {
+            if let Some(desc) = &embed.description {
+                running_chars_total += desc.chars().count();
+                running_total += desc.graphemes(true).count();
+            }
+        }
+
+        if running_total <= max_length && running_chars_total as f64 <= (max_length as f64 * 1.2) {
             Ok(())
         } else {
             Err(create_error!(PayloadTooLarge))

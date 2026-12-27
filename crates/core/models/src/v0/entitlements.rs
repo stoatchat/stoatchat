@@ -65,6 +65,14 @@ auto_derived!(
         pub since: Timestamp,
     }
 
+    /// Public badge derived from an active entitlement
+    pub struct EntitlementBadge {
+        /// Entitlement key
+        pub key: EntitlementKey,
+        /// Start of the holder's current streak of access
+        pub since: Timestamp,
+    }
+
     /// Set an entitlement
     pub struct DataSetEntitlement {
         /// Time at which this entitlement stops granting access
@@ -88,6 +96,11 @@ impl EntitlementKey {
             .find(|key| key.id() == id)
             .copied()
     }
+
+    /// Whether this entitlement grants a public badge on the user's profile
+    pub const fn has_badge(&self) -> bool {
+        matches!(self, EntitlementKey::UpcomingSubscription)
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
@@ -103,5 +116,11 @@ mod tests {
             );
             assert_eq!(EntitlementKey::from_id(key.id()), Some(*key));
         }
+    }
+
+    #[test]
+    fn subscription_entitlement_grants_badge() {
+        assert!(EntitlementKey::UpcomingSubscription.has_badge());
+        assert!(!EntitlementKey::StoatStaff.has_badge());
     }
 }

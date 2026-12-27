@@ -27,3 +27,6 @@ account_events_exchange = "revolt.accounts.test"
 
 [api.entitlements.issuers]
 test = ["test-entitlements-secret"]
+
+[features.limits.entitlement.01M4RAYY7V89HXNNNJNN7003CE]
+message_length = 4321

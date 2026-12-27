@@ -80,6 +80,7 @@ mod test {
     #[rocket::async_test]
     async fn delete_server() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, user) = harness.new_user().await;
 
         let (server, channels) = Server::create(
@@ -103,7 +104,7 @@ mod test {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_server@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let ticket = MFATicket::new(account.id.to_string(), true);
@@ -132,6 +133,7 @@ mod test {
     #[rocket::async_test]
     async fn mfa_fail() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, user) = harness.new_user().await;
 
         let (server, channels) = Server::create(
@@ -154,7 +156,7 @@ mod test {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_server@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let response = harness

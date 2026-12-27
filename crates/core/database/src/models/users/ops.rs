@@ -57,9 +57,12 @@ pub trait AbstractUsers: Sync + Send {
     ///
     /// The write only applies if its revision is greater than the stored revision
     /// from the same issuer. A different issuer always replaces the entry.
-    /// Returns the entitlement stored for this key after the call.
-    async fn set_user_entitlement(&self, id: &str, entitlement: &Entitlement)
-        -> Result<Entitlement>;
+    /// Returns the stored entitlement and, if applied, the user immediately before the write.
+    async fn set_user_entitlement(
+        &self,
+        id: &str,
+        entitlement: &Entitlement,
+    ) -> Result<(Entitlement, Option<User>)>;
 
     /// Delete a user by their id
     async fn delete_user(&self, id: &str) -> Result<()>;

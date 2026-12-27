@@ -37,6 +37,13 @@ pub struct FxTwitterStatus {
     pub created_timestamp: usize,
 
     pub quote: Option<FxTwitterQuote>,
+    pub translation: Option<FxTwitterTranslation>,
+}
+
+#[allow(unused)]
+#[derive(Debug, Deserialize, Clone)]
+pub struct FxTwitterTranslation {
+    pub text: String,
 }
 
 impl FxTwitterStatus {
@@ -105,7 +112,7 @@ pub struct FxTwitterMediaVideoElement {
     pub thumbnail_url: String,
     pub width: usize,
     pub height: usize,
-    pub duration: usize,
+    pub duration: f64,
     pub format: String,
     pub formats: Vec<FxTwitterMediaVideoElementFormat>,
 }

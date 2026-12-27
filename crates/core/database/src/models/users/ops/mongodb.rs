@@ -309,7 +309,7 @@ impl AbstractUsers for MongoDb {
         &self,
         id: &str,
         entitlement: &Entitlement,
-    ) -> Result<Entitlement> {
+    ) -> Result<(Entitlement, Option<User>)> {
         let key = to_bson(&entitlement.key)
             .map_err(|_| create_database_error!("to_bson", "entitlement"))?;
         let value =
@@ -318,9 +318,9 @@ impl AbstractUsers for MongoDb {
         // Only match if no entry for this key from the same issuer has an equal or
         // newer revision, so the check and the write happen in one atomic update.
         // Revisions are per issuer, so a different issuer always replaces the entry.
-        let result = self
+        let previous = self
             .col::<User>(COL)
-            .update_one(
+            .find_one_and_update(
                 doc! {
                     "_id": id,
                     "entitlements": {
@@ -349,11 +349,12 @@ impl AbstractUsers for MongoDb {
                     }
                 }],
             )
+            .return_document(mongodb::options::ReturnDocument::Before)
             .await
-            .map_err(|_| create_database_error!("update_one", COL))?;
+            .map_err(|_| create_database_error!("find_one_and_update", COL))?;
 
-        if result.matched_count == 1 {
-            return Ok(entitlement.clone());
+        if let Some(previous) = previous {
+            return Ok((entitlement.clone(), Some(previous)));
         }
 
         // Either the user does not exist or the stored revision is newer
@@ -365,7 +366,8 @@ impl AbstractUsers for MongoDb {
                     .into_iter()
                     .find(|existing| existing.key == entitlement.key)
             })
-            .ok_or_else(|| create_database_error!("update_one", COL))
+            .map(|stored| (stored, None))
+            .ok_or_else(|| create_database_error!("find_one_and_update", COL))
     }
 
     /// Delete a user by their id

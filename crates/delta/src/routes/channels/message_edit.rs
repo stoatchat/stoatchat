@@ -1,6 +1,6 @@
 use iso8601_timestamp::Timestamp;
 use revolt_database::{
-    Database, Message, PartialMessage, User, tasks,
+    Database, Message, PartialMessage, User, UserFlagsValue, tasks,
     util::{permissions::DatabasePermissionQuery, reference::Reference},
 };
 use revolt_models::v0::{self, Embed};
@@ -21,6 +21,13 @@ pub async fn edit(
     msg: Reference<'_>,
     edit: Json<v0::DataEditMessage>,
 ) -> Result<Json<v0::Message>> {
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedSendMessages) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Send Messages".to_string()
+        }));
+    }
+
     let edit = edit.into_inner();
     edit.validate().map_err(|error| {
         create_error!(FailedValidation {
@@ -55,6 +62,12 @@ pub async fn edit(
         return Err(create_error!(CannotEditMessage));
     }
 
+    if message.voice.is_some() && edit.content.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(create_error!(FailedValidation {
+            error: "Content is not permitted in voice messages".to_string()
+        }));
+    }
+
     message.edited = Some(Timestamp::now_utc());
     let mut partial = PartialMessage {
         edited: message.edited,
@@ -66,42 +79,41 @@ pub async fn edit(
         partial.content = Some(content.clone());
     }
 
-    // 2. Clear any auto generated embeds
-    let mut new_embeds: Vec<Embed> = vec![];
-    if let Some(embeds) = &message.embeds {
-        for embed in embeds {
-            if let Embed::Text(embed) = embed {
-                new_embeds.push(Embed::Text(embed.clone()))
+    if message.voice.is_none() {
+        // 2. Clear any auto generated embeds
+        let mut new_embeds: Vec<Embed> = vec![];
+        if let Some(embeds) = &message.embeds {
+            for embed in embeds {
+                if let Embed::Text(embed) = embed {
+                    new_embeds.push(Embed::Text(embed.clone()))
+                }
             }
         }
-    }
 
-    // 3. Replace if we are given new embeds
-    if let Some(embeds) = edit.embeds {
-        // Ensure we have permissions to send embeds
-        permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
+        // 3. Replace if we are given new embeds
+        if let Some(embeds) = edit.embeds {
+            // Ensure we have permissions to send embeds
+            permissions.throw_if_lacking_channel_permission(ChannelPermission::SendEmbeds)?;
 
-        new_embeds.clear();
+            new_embeds.clear();
 
-        for embed in embeds {
-            new_embeds.push(message.create_embed(db, embed).await?);
+            for embed in embeds {
+                new_embeds.push(message.create_embed(db, embed).await?);
+            }
         }
-    }
 
-    partial.embeds = Some(new_embeds);
+        partial.embeds = Some(new_embeds);
+    }
 
     message.update(db, partial, vec![]).await?;
 
     // Queue up a task for processing embeds if the we have sufficient permissions
-    if permissions.has_channel_permission(ChannelPermission::SendEmbeds) {
-        if let Some(content) = edit.content {
-            tasks::process_embeds::queue(
-                message.channel.to_string(),
-                message.id.to_string(),
-                content,
-            )
+    if message.voice.is_none()
+        && permissions.has_channel_permission(ChannelPermission::SendEmbeds)
+        && let Some(content) = edit.content
+    {
+        tasks::process_embeds::queue(message.channel.to_string(), message.id.to_string(), content)
             .await;
-        }
     }
 
     Ok(Json(message.into_model(None, None)))
@@ -237,5 +249,31 @@ mod test {
             Status::Forbidden,
             "External emoji was edited into embed title without UseExternalEmojis"
         );
+    }
+
+    #[rocket::async_test]
+    async fn restricted_send_messages_blocks_edit() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&user).await;
+        let (channel, _, message) = harness.new_message(&user, &server, channels).await;
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedSendMessages])
+            .await;
+
+        let response = harness
+            .client
+            .patch(format!(
+                "/channels/{}/messages/{}",
+                channel.id(),
+                message.id
+            ))
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(json!({ "content": "edited" }).to_string())
+            .dispatch()
+            .await;
+        TestHarness::assert_restricted(response, "Send Messages").await;
     }
 }

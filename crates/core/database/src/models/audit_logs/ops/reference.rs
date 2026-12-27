@@ -42,13 +42,13 @@ impl AbstractAuditLogs for ReferenceDb {
                 }
 
                 if let Some(before) = &query.before {
-                    if &entry.id > before {
+                    if &entry.id >= before {
                         return false;
                     };
                 };
 
                 if let Some(after) = &query.after {
-                    if &entry.id < after {
+                    if &entry.id <= after {
                         return false;
                     };
                 };
@@ -75,7 +75,15 @@ impl AbstractAuditLogs for ReferenceDb {
             .collect::<Vec<_>>();
 
         logs.sort_by(|a, b| b.id.cmp(&a.id));
-        logs.truncate(query.limit as usize);
+
+        // Keep the oldest when paging forwards, or we'd skip entries
+        if query.after.is_some() && query.before.is_none() {
+            let skip = logs.len().saturating_sub(query.limit as usize);
+            logs.drain(..skip);
+        } else {
+            logs.truncate(query.limit as usize);
+        }
+
         Ok(logs)
     }
 }

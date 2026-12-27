@@ -34,13 +34,15 @@ pub async fn delete_bot(
 #[cfg(test)]
 mod test {
     use crate::{rocket, util::test::TestHarness};
-    use revolt_database::{events::client::EventV1, Bot, Totp, MFATicket};
+    use revolt_database::{events::client::EventV1, Bot, Totp, MFATicket, UserFlagsValue};
+    use revolt_models::v0::UserFlags;
     use rocket::http::{Header, Status};
     use crate::util::test::PubSubTestHelper;
 
     #[rocket::async_test]
     async fn delete_bot() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, user) = harness.new_user().await;
 
         let (bot, _) = Bot::create(&harness.db, TestHarness::rand_string(), &user, None)
@@ -53,7 +55,7 @@ mod test {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let ticket = MFATicket::new(account.id.to_string(), true);
@@ -80,7 +82,8 @@ mod test {
 
         match event {
             EventV1::UserUpdate { data, .. } => {
-                assert_eq!(data.flags, Some(2));
+                let flags = UserFlagsValue(data.flags.expect("flags set on delete") as i32);
+                assert!(flags.has(UserFlags::Deleted));
             }
             _ => unreachable!(),
         }
@@ -89,6 +92,7 @@ mod test {
     #[rocket::async_test]
     async fn fail_mfa() {
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("smtp.test");
         let (mut account, session, user) = harness.new_user().await;
         let (bot, _) = Bot::create(&harness.db, TestHarness::rand_string(), &user, None)
             .await
@@ -99,7 +103,7 @@ mod test {
         };
 
         account.mfa.totp_token = totp.clone();
-        account.email = "delete_account@smtp.test".to_string();
+        account.email = email.clone();
         account.save(&harness.db).await.unwrap();
 
         let response = harness

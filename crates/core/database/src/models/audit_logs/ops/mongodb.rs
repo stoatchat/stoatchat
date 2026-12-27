@@ -24,6 +24,9 @@ impl AbstractAuditLogs for MongoDb {
             "server": server
         };
 
+        // Go oldest first when paging forwards, or we'd skip entries
+        let oldest_first = query.after.is_some() && query.before.is_none();
+
         if let Some(user) = query.user {
             filter.insert("user", user);
         };
@@ -52,15 +55,23 @@ impl AbstractAuditLogs for MongoDb {
             filter.insert("_id", doc);
         };
 
-        self.find_with_options(
-            COL,
-            filter,
-            FindOptions::builder()
-                .limit(query.limit)
-                .sort(doc! { "_id": -1 })
-                .build(),
-        )
-        .await
-        .map_err(|_| create_database_error!("find", COL))
+        let mut logs: Vec<AuditLogEntry> = self
+            .find_with_options(
+                COL,
+                filter,
+                FindOptions::builder()
+                    .limit(query.limit)
+                    .sort(doc! { "_id": if oldest_first { 1 } else { -1 } })
+                    .build(),
+            )
+            .await
+            .map_err(|_| create_database_error!("find", COL))?;
+
+        // Flip it back so the newest is still first
+        if oldest_first {
+            logs.reverse();
+        }
+
+        Ok(logs)
     }
 }

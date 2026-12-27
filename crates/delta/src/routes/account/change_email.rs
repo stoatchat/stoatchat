@@ -50,6 +50,7 @@ mod tests {
         overwrite_config(|config| config.api.smtp.host = "".to_string()).await;
 
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("valid.com");
         let (account, session, _) = harness.new_user().await;
 
         let res = harness.client
@@ -58,7 +59,7 @@ mod tests {
             .header(Header::new("X-Session-Token", session.token.clone()))
             .body(
                 json!({
-                    "email": "validexample@valid.com",
+                    "email": &email,
                     "current_password": "password_insecure"
                 })
                 .to_string(),
@@ -70,7 +71,7 @@ mod tests {
 
         let account = harness.db.fetch_account(&account.id).await.unwrap();
 
-        assert_eq!(account.email, "validexample@valid.com");
+        assert_eq!(account.email, email);
     }
 
     #[rocket::async_test]
@@ -120,6 +121,7 @@ mod tests {
         overwrite_config(|config| config.api.smtp.host = "".to_string()).await;
 
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("valid.com");
         let (mut account, session, _) = harness.new_user().await;
 
         let totp = Totp::Enabled {
@@ -139,7 +141,7 @@ mod tests {
             .header(Header::new("X-MFA-Ticket", ticket.token))
             .body(
                 json!({
-                    "email": "validexample@valid.com",
+                    "email": &email,
                     "current_password": "password_insecure"
                 })
                 .to_string(),
@@ -151,7 +153,7 @@ mod tests {
 
         let account = harness.db.fetch_account(&account.id).await.unwrap();
 
-        assert_eq!(account.email, "validexample@valid.com");
+        assert_eq!(account.email, email);
     }
 
     #[rocket::async_test]
@@ -159,6 +161,7 @@ mod tests {
         overwrite_config(|config| config.api.smtp.host = "".to_string()).await;
 
         let harness = TestHarness::new().await;
+        let email = TestHarness::rand_email("valid.com");
         let (mut account, session, _) = harness.new_user().await;
 
         let totp = Totp::Enabled {
@@ -174,7 +177,7 @@ mod tests {
             .header(Header::new("X-Session-Token", session.token.clone()))
             .body(
                 json!({
-                    "email": "validexample@valid.com",
+                    "email": &email,
                     "current_password": "password_insecure"
                 })
                 .to_string(),
