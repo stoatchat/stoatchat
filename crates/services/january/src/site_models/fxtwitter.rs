@@ -37,6 +37,13 @@ pub struct FxTwitterStatus {
     pub created_timestamp: usize,
 
     pub quote: Option<FxTwitterQuote>,
+    pub translation: Option<FxTwitterTranslation>,
+}
+
+#[allow(unused)]
+#[derive(Debug, Deserialize, Clone)]
+pub struct FxTwitterTranslation {
+    pub text: String,
 }
 
 impl FxTwitterStatus {
