@@ -16,6 +16,20 @@ jobs:
   check:
     name: Rust project
     runs-on: arc-runner-set
+    env:
+      # Generate the OpenAPI spec on main, and on PRs from branches of this
+      # repository that are not owned by automation. The spec is pushed to a
+      # branch/<branch> branch of stoatchat/javascript-client-api.
+      GENERATE_SPEC: >-
+        ${{
+          (github.event_name == 'push' && github.ref_name == 'main') ||
+          (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            !startsWith(github.head_ref, 'renovate/') &&
+            !startsWith(github.head_ref, 'dependabot/') &&
+            !startsWith(github.head_ref, 'backport/') &&
+            !startsWith(github.head_ref, 'release-please--'))
+        }}
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
@@ -60,29 +74,33 @@ jobs:
           mise test
 
       - name: Start API in background
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         env:
           TEST_DB: REFERENCE
         run: |
           mise build --bin revolt-delta && (mise service:api &)
 
       - name: Wait for API to go up
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         uses: nev7n/wait_for_response@7fef3c1a6e8939d0b09062f14fec50d3c5d15fa1 # v1.0.1
         with:
           url: "http://localhost:14702/"
 
+      - name: Download OpenAPI specification
+        if: env.GENERATE_SPEC == 'true'
+        run: curl --fail --silent --show-error http://localhost:14702/openapi.json -o OpenAPI.json
+
       - name: Checkout API repository
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           repository: stoatchat/javascript-client-api
           path: api
           ssh-key: ${{ secrets.DEPLOY_KEY_JAVASCRIPT_CLIENT_API }}
 
-      - name: Download OpenAPI specification
+      - name: Copy OpenAPI specification into API repository
         if: github.event_name != 'pull_request' && github.ref_name == 'main'
-        run: curl http://localhost:14702/openapi.json -o api/OpenAPI.json
+        run: cp OpenAPI.json api/OpenAPI.json
 
       - name: Commit changes
         if: github.event_name != 'pull_request' && github.ref_name == 'main'
@@ -93,3 +111,21 @@ jobs:
           author_name: Stoat CI
           author_email: stoat-ci@users.noreply.github.com
           message: "chore: generate OpenAPI specification"
+
+      # Force-pushed as javascript-client-api main plus one spec commit.
+      - name: Push OpenAPI specification to API repository branch
+        if: env.GENERATE_SPEC == 'true'
+        working-directory: api
+        env:
+          TARGET: branch/${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git config user.name "Stoat CI"
+          git config user.email "stoat-ci@users.noreply.github.com"
+          git checkout -B "$TARGET"
+          cp ../OpenAPI.json OpenAPI.json
+          git add OpenAPI.json
+          git diff --cached --quiet || git commit \
+            -m "chore: generate OpenAPI specification" \
+            -m "From ${{ github.repository }}@$SHA"
+          git push --force origin "HEAD:refs/heads/$TARGET"
