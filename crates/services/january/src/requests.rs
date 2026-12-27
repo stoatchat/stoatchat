@@ -56,6 +56,9 @@ lazy_static! {
     /// Regex for matching twitter URLs (and fixers)
     static ref RE_URL_TWITTER: Regex = Regex::new("^(?:(?:https?:)?//)?(?:(?:www|mobile)\\.)?(?:(?:vx|fx)?twitter|(?:fixv|fixup|girlcock|stupidpenis|hotyurise)?x)\\.com/(?:[^/?#]+/){1,2}status/(\\d+)(?:/[^?#]*)?(?:\\?(?:[^#]*?&)?lang=([A-Za-z\\-]{2,10})(?:[&#]|$))?").expect("valid regex");
 
+    /// Language segment in the path of fixer-style tweet links: `.../status/<id>/en`
+    static ref RE_URL_TWITTER_PATH_LANG: Regex = Regex::new("^[^?#]*/status/\\d+/([a-z]{2}(?:-[A-Za-z]{2,4})?)/?(?:[?#]|$)").expect("valid regex");
+
     /// Regex for matching YouTube Shorts URLs
     pub static ref RE_URL_YOUTUBE_SHORTS: Regex = Regex::new("^(?:(?:https?:)?//)?(?:(?:www\\.)?youtube\\.com)/shorts/([a-zA-Z0-9_-]+)").expect("valid regex");
 
@@ -384,7 +387,14 @@ impl Request {
             Ok(embed)
         } else if let Some(match_) = RE_URL_TWITTER.captures(&url) {
             let id = &match_[1];
-            let lang = match_.get(2).map(|e| e.as_str().to_string());
+            let lang = match_
+                .get(2)
+                .map(|e| e.as_str().to_string())
+                .or_else(|| {
+                    RE_URL_TWITTER_PATH_LANG
+                        .captures(&url)
+                        .map(|c| c[1].to_string())
+                });
             let embed = specialty::SpecialtySitesGenerator::twitter(id, lang).await?;
 
             EMBED_CACHE.insert(url.to_owned(), embed.clone()).await;

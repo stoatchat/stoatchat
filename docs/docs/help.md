@@ -22,8 +22,9 @@ You can contribute translations through [**Weblate**](https://translate.stoat.ch
 
 ### 3. Donate
 
-Stoat is not backed by a big company, is not currently monetised (for example, via a subscription service) and does not serve you advertisements; as such, Stoat currently relies entirely on donations.
-You can learn more about donating [here](https://ko-fi.com/stoatchat) - if you want to make a larger donation, please consult me first.
+Stoat is a grassroots project and does not serve you advertisements. We are primarily funded through donations and grants.
+You can learn more about donating [here](https://ko-fi.com/stoatchat). If you want to make a larger donation, please contact us first at [contact@stoat.chat](mailto:contact@stoat.chat).
+You'll also be able to support us in-app via a subscription later.
 
 ### 4. Join the project
 
