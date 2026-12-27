@@ -1,0 +1,26 @@
+name: Remove API repository branch
+
+on:
+  delete:
+
+jobs:
+  delete-api-branch:
+    name: Delete API repository branch
+    if: github.event.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout API repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          repository: stoatchat/javascript-client-api
+          path: api
+          ssh-key: ${{ secrets.DEPLOY_KEY_JAVASCRIPT_CLIENT_API }}
+
+      - name: Delete branch
+        working-directory: api
+        env:
+          TARGET: branch/${{ github.event.ref }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
+            git push origin --delete "$TARGET"
+          fi
