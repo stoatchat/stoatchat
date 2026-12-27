@@ -133,6 +133,7 @@ mod test {
                 content: Some("Test message".to_string()),
                 nonce: None,
                 attachments: None,
+                voice: None,
                 replies: None,
                 embeds: None,
                 masquerade: None,
