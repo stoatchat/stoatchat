@@ -1,9 +1,9 @@
-use revolt_database::{Channel, Database, RelationshipStatus, User};
+use revolt_database::{Channel, Database, RelationshipStatus, User, UserFlagsValue};
 use revolt_models::v0;
-use revolt_result::{create_error, Result};
+use revolt_result::{Result, create_error};
 
-use rocket::serde::json::Json;
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Create Group
@@ -18,6 +18,12 @@ pub async fn create_group(
 ) -> Result<Json<v0::Channel>> {
     if user.bot.is_some() {
         return Err(create_error!(IsBot));
+    }
+    let flags = UserFlagsValue(user.flags.unwrap_or(0));
+    if flags.has(v0::UserFlags::RestrictedCreateServer) {
+        return Err(create_error!(AccountRestricted {
+            restriction: "Create Server".to_string()
+        }));
     }
 
     let data = data.into_inner();
@@ -41,11 +47,11 @@ pub async fn create_group(
 
 #[cfg(test)]
 mod test {
+    use crate::util::test::PubSubTestHelper;
     use crate::{rocket, util::test::TestHarness};
     use revolt_database::events::client::EventV1;
     use revolt_models::v0;
     use rocket::http::{ContentType, Header, Status};
-    use crate::util::test::PubSubTestHelper;
 
     #[rocket::async_test]
     async fn create_group() {
@@ -100,5 +106,20 @@ mod test {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[rocket::async_test]
+    async fn restricted_create_group() {
+        let harness = TestHarness::new().await;
+        let (_, session, mut user) = harness.new_user().await;
+
+        harness
+            .restrict_user(&mut user, &[v0::UserFlags::RestrictedCreateServer])
+            .await;
+
+        let response = harness
+            .post_json(&session, "/channels/create".into(), json!({ "name": "no" }))
+            .await;
+        TestHarness::assert_restricted(response, "Create Server").await;
     }
 }
