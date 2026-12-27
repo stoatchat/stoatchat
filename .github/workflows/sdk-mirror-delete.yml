@@ -1,0 +1,54 @@
+name: Remove SDK mirror branch
+
+on:
+  delete:
+
+jobs:
+  notify-sdk:
+    name: Notify SDK repository
+    if: >-
+      github.event.ref_type == 'branch' &&
+      !startsWith(github.event.ref, 'renovate/') &&
+      !startsWith(github.event.ref, 'dependabot/') &&
+      !startsWith(github.event.ref, 'backport/') &&
+      !startsWith(github.event.ref, 'release-please--')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ vars.SDK_MIRROR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_MIRROR_APP_PRIVATE_KEY }}
+          owner: stoatchat
+          repositories: javascript-client-sdk
+
+      - name: Trigger SDK mirror deletion
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ github.event.ref }}
+        run: |
+          gh api repos/stoatchat/javascript-client-sdk/actions/workflows/mirror-build.yml/dispatches \
+            -f ref=main \
+            -f "inputs[action]=delete" \
+            -f "inputs[branch]=$BRANCH"
+
+  delete-api-branch:
+    name: Delete API repository branch
+    if: github.event.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout API repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          repository: stoatchat/javascript-client-api
+          path: api
+          ssh-key: ${{ secrets.DEPLOY_KEY_JAVASCRIPT_CLIENT_API }}
+
+      - name: Delete branch
+        working-directory: api
+        env:
+          TARGET: branch/${{ github.event.ref }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
+            git push origin --delete "$TARGET"
+          fi

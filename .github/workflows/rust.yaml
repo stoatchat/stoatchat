@@ -16,6 +16,23 @@ jobs:
   check:
     name: Rust project
     runs-on: arc-runner-set
+    env:
+      # Generate the OpenAPI spec on main, and on PRs from branches of this
+      # repository that are not owned by automation. The spec is mirrored into
+      # a build/<branch> branch of stoatchat/javascript-client-sdk.
+      GENERATE_SPEC: >-
+        ${{
+          (github.event_name == 'push' && github.ref_name == 'main') ||
+          (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            !startsWith(github.head_ref, 'renovate/') &&
+            !startsWith(github.head_ref, 'dependabot/') &&
+            !startsWith(github.head_ref, 'backport/') &&
+            !startsWith(github.head_ref, 'release-please--'))
+        }}
+    outputs:
+      mirror_branch: ${{ steps.mirror.outputs.branch }}
+      mirror_sha: ${{ steps.mirror.outputs.sha }}
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
@@ -60,29 +77,51 @@ jobs:
           mise test
 
       - name: Start API in background
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         env:
           TEST_DB: REFERENCE
         run: |
           mise build --bin revolt-delta && (mise service:api &)
 
       - name: Wait for API to go up
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         uses: nev7n/wait_for_response@7fef3c1a6e8939d0b09062f14fec50d3c5d15fa1 # v1.0.1
         with:
           url: "http://localhost:14702/"
 
+      - name: Download OpenAPI specification
+        if: env.GENERATE_SPEC == 'true'
+        run: curl --fail --silent --show-error http://localhost:14702/openapi.json -o OpenAPI.json
+
+      - name: Upload OpenAPI specification
+        if: env.GENERATE_SPEC == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openapi-spec
+          path: OpenAPI.json
+          retention-days: 3
+
+      - name: Mark branch for SDK mirror
+        id: mirror
+        if: env.GENERATE_SPEC == 'true'
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
       - name: Checkout API repository
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: env.GENERATE_SPEC == 'true'
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           repository: stoatchat/javascript-client-api
           path: api
           ssh-key: ${{ secrets.DEPLOY_KEY_JAVASCRIPT_CLIENT_API }}
 
-      - name: Download OpenAPI specification
+      - name: Copy OpenAPI specification into API repository
         if: github.event_name != 'pull_request' && github.ref_name == 'main'
-        run: curl http://localhost:14702/openapi.json -o api/OpenAPI.json
+        run: cp OpenAPI.json api/OpenAPI.json
 
       - name: Commit changes
         if: github.event_name != 'pull_request' && github.ref_name == 'main'
@@ -93,3 +132,49 @@ jobs:
           author_name: Stoat CI
           author_email: stoat-ci@users.noreply.github.com
           message: "chore: generate OpenAPI specification"
+
+      # Force-pushed as javascript-client-api main plus one spec commit.
+      - name: Push OpenAPI specification to API repository branch
+        if: env.GENERATE_SPEC == 'true'
+        working-directory: api
+        env:
+          TARGET: branch/${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git config user.name "Stoat CI"
+          git config user.email "stoat-ci@users.noreply.github.com"
+          git checkout -B "$TARGET"
+          cp ../OpenAPI.json OpenAPI.json
+          git add OpenAPI.json
+          git diff --cached --quiet || git commit \
+            -m "chore: generate OpenAPI specification" \
+            -m "From ${{ github.repository }}@$SHA"
+          git push --force origin "HEAD:refs/heads/$TARGET"
+
+  notify-sdk:
+    name: Notify SDK repository
+    needs: check
+    if: needs.check.outputs.mirror_branch != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ vars.SDK_MIRROR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_MIRROR_APP_PRIVATE_KEY }}
+          owner: stoatchat
+          repositories: javascript-client-sdk
+
+      - name: Trigger SDK mirror build
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ needs.check.outputs.mirror_branch }}
+          SHA: ${{ needs.check.outputs.mirror_sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          gh api repos/stoatchat/javascript-client-sdk/actions/workflows/mirror-build.yml/dispatches \
+            -f ref=main \
+            -f "inputs[action]=push" \
+            -f "inputs[branch]=$BRANCH" \
+            -f "inputs[sha]=$SHA" \
+            -f "inputs[run_id]=$RUN_ID"
