@@ -20,6 +20,7 @@ default = ["sentry"]
 # Utility
 config = { workspace = true }
 cached = { workspace = true }
+url = { workspace = true }
 
 # Serde
 serde = { workspace = true }

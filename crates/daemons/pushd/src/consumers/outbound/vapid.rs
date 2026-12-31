@@ -96,6 +96,31 @@ impl Consumer for VapidOutboundConsumer {
             },
         };
 
+        // Subscriptions saved before endpoint validation existed may still point anywhere
+        if !revolt_config::config()
+            .await
+            .pushd
+            .vapid
+            .is_allowed_endpoint(&subscription.endpoint)
+        {
+            context.add("push.dropped", "disallowed_endpoint");
+            record_skip(&payload.user_id, Some(&payload.session_id), "disallowed_endpoint");
+
+            if let Err(err) = self
+                .db
+                .remove_push_subscription_by_session_id(&payload.session_id)
+                .await
+            {
+                error!(
+                    error = ?err,
+                    session_id = %payload.session_id,
+                    "Failed to remove push subscription"
+                );
+            }
+
+            return Ok(());
+        }
+
         let payload_body = match payload.notification {
             PayloadKind::FRReceived(alert) => {
                 let name = alert
