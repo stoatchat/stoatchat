@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{File, Role, User};
+use super::{File, Role, User, UserIndicator};
 
 use iso8601_timestamp::Timestamp;
 use once_cell::sync::Lazy;
@@ -76,6 +76,10 @@ auto_derived_partial!(
         /// Whether the member is server-wide voice deafened
         #[serde(skip_serializing_if = "is_true", default = "default_true")]
         pub can_receive: bool,
+
+        /// Member's server indicator
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub indicator: Option<UserIndicator>,
     },
     "PartialMember"
 );
@@ -101,6 +105,7 @@ auto_derived!(
         CanPublish,
         JoinedAt,
         VoiceChannel,
+        Indicator,
     }
 
     /// Member removal intention
@@ -156,6 +161,8 @@ auto_derived!(
         pub can_receive: Option<bool>,
         /// voice channel to move to if already in a voice channel
         pub voice_channel: Option<String>,
+        /// Server typing indicator
+        pub indicator: Option<UserIndicator>,
         /// Fields to remove from channel object
         #[cfg_attr(feature = "serde", serde(default))]
         pub remove: Vec<FieldsMember>,

@@ -517,13 +517,17 @@ impl User {
             .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
     }
 
-    /// Indicator, if this is a bot or the user still holds the entitlement for it
-    pub async fn visible_indicator(&self) -> Option<v0::UserIndicator> {
-        if self.bot.is_some()
+    /// Whether this user/bot may set and show indicators
+    pub async fn can_use_indicator(&self) -> bool {
+        self.bot.is_some()
             || self
                 .has_entitlement(EntitlementKey::UpcomingSubscription)
                 .await
-        {
+    }
+
+    /// Indicator, if this user may currently show it
+    pub async fn visible_indicator(&self) -> Option<v0::UserIndicator> {
+        if self.can_use_indicator().await {
             self.indicator
         } else {
             None
@@ -680,15 +684,19 @@ impl User {
         perspective: &User,
         ids: &[String],
     ) -> Result<Vec<v0::User>> {
-        let online_ids = filter_online(ids).await;
+        Ok(User::into_known_many(db.fetch_users(ids).await?, perspective).await)
+    }
 
-        Ok(
-            join_all(db.fetch_users(ids).await?.into_iter().map(|user| async {
-                let is_online = online_ids.contains(&user.id);
-                user.into_known(perspective, is_online).await
-            }))
-            .await,
-        )
+    /// Convert already-fetched users as mutuals from `perspective`
+    pub async fn into_known_many(users: Vec<User>, perspective: &User) -> Vec<v0::User> {
+        let ids: Vec<String> = users.iter().map(|user| user.id.clone()).collect();
+        let online_ids = filter_online(&ids).await;
+
+        join_all(users.into_iter().map(|user| async {
+            let is_online = online_ids.contains(&user.id);
+            user.into_known(perspective, is_online).await
+        }))
+        .await
     }
 
     /// Find a free discriminator for a given username

@@ -144,7 +144,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.into()),
+            Some(member.into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("0".to_string()),
             false,

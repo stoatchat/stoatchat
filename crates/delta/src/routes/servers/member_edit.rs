@@ -86,6 +86,18 @@ pub async fn edit(
         return Err(create_error!(InvalidOperation));
     }
 
+    if data.indicator.is_some() || data.remove.contains(&v0::FieldsMember::Indicator) {
+        if user.id != member.id.user {
+            return Err(create_error!(InvalidOperation));
+        }
+
+        if data.indicator.is_some() && !user.can_use_indicator().await {
+            return Err(create_error!(MissingEntitlement {
+                entitlement: v0::EntitlementKey::UpcomingSubscription.id().to_string()
+            }));
+        }
+    }
+
     if data.avatar.is_some() || data.remove.contains(&v0::FieldsMember::Avatar) {
         if user.id == member.id.user {
             permissions.throw_if_lacking_channel_permission(ChannelPermission::ChangeAvatar)?;
@@ -209,6 +221,7 @@ pub async fn edit(
         can_publish,
         can_receive,
         voice_channel: _,
+        indicator,
     } = data;
 
     let mut partial = PartialMember {
@@ -218,6 +231,7 @@ pub async fn edit(
         timeout,
         can_publish,
         can_receive,
+        indicator,
         ..Default::default()
     };
 
@@ -335,5 +349,5 @@ pub async fn edit(
         voice_client.remove_user(&node, &user.id, &channel).await?;
     };
 
-    Ok(Json(member.into()))
+    Ok(Json(member.into_model(&target_user).await))
 }

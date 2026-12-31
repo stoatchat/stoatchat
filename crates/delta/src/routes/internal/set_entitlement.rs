@@ -19,6 +19,8 @@ use crate::util::entitlement_issuer::EntitlementIssuer;
 /// A time in the past for `expires_at` revokes the entitlement. An applied
 /// write sends the user an `EntitlementsUpdate` event, and a `UserUpdate`
 /// event if it changes the user's public entitlement badges or visible indicator.
+/// Servers where the user has a member indicator get a `ServerMemberUpdate`
+/// when they gain or lose the right to show it.
 ///
 /// This is intentionally left out of the OpenAPI docs.
 /// It uses the config key api.entitlements.issuers to determine access. This is intended for server to server communication.
@@ -52,6 +54,7 @@ pub async fn set_entitlement(
 
     if let Some(mut previous) = previous {
         let indicator_before = previous.visible_indicator().await;
+        let could_use_indicator = previous.can_use_indicator().await;
         let badge_changed = if key.has_badge() {
             let previous_badges = previous.entitlement_badges().await;
             let entitlements = previous.entitlements.get_or_insert_with(Vec::new);
@@ -95,6 +98,32 @@ pub async fn set_entitlement(
             }
             .p(user_id.to_string())
             .await;
+        }
+
+        let can_use_indicator = user.can_use_indicator().await;
+        if could_use_indicator != can_use_indicator {
+            for member in db.fetch_all_memberships(user_id).await? {
+                let Some(indicator) = member.indicator else {
+                    continue;
+                };
+
+                let (indicator, clear) = if can_use_indicator {
+                    (Some(indicator), vec![])
+                } else {
+                    (None, vec![v0::FieldsMember::Indicator])
+                };
+
+                EventV1::ServerMemberUpdate {
+                    id: member.id.clone().into(),
+                    data: v0::PartialMember {
+                        indicator,
+                        ..Default::default()
+                    },
+                    clear,
+                }
+                .p(member.id.server.clone())
+                .await;
+            }
         }
     } else {
         info!(

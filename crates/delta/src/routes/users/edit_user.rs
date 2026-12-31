@@ -46,13 +46,7 @@ pub async fn edit(
         user = target_user;
     }
 
-    // Bots always have indicators
-    if data.indicator.is_some()
-        && user.bot.is_none()
-        && !user
-            .has_entitlement(EntitlementKey::UpcomingSubscription)
-            .await
-    {
+    if data.indicator.is_some() && !user.can_use_indicator().await {
         return Err(create_error!(MissingEntitlement {
             entitlement: EntitlementKey::UpcomingSubscription.id().to_string()
         }));

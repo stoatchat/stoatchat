@@ -903,22 +903,23 @@ impl Message {
                 .collect::<HashSet<String>>()
                 .into_iter()
                 .collect::<Vec<String>>();
-            let users = User::fetch_many_ids_as_mutuals(db, perspective, &user_ids).await?;
+            let db_users = db.fetch_users(&user_ids).await?;
+            let members = if let Some(server_id) = server_id {
+                Some(
+                    crate::Member::into_models(
+                        db.fetch_members(server_id, &user_ids).await?,
+                        &db_users,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
 
             Ok(BulkMessageResponse::MessagesAndUsers {
                 messages,
-                users,
-                members: if let Some(server_id) = server_id {
-                    Some(
-                        db.fetch_members(server_id, &user_ids)
-                            .await?
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                    )
-                } else {
-                    None
-                },
+                users: User::into_known_many(db_users, perspective).await,
+                members,
             })
         } else {
             Ok(BulkMessageResponse::JustMessages(messages))

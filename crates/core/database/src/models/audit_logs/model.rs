@@ -4,7 +4,7 @@ use iso8601_timestamp::Timestamp;
 use revolt_config::config;
 use ulid::Ulid;
 
-use crate::{Database, PartialChannel, PartialMember, PartialRole, PartialServer, User, PartialEmoji};
+use crate::{Database, Member, PartialChannel, PartialMember, PartialRole, PartialServer, User, PartialEmoji};
 use revolt_models::v0;
 use revolt_permissions::OverrideField;
 use revolt_result::Result;
@@ -262,13 +262,10 @@ impl AuditLogEntry {
 
         let user_ids = user_ids.into_iter().collect::<Vec<_>>();
 
-        let users = User::fetch_many_ids_as_mutuals(db, user, &user_ids).await?;
-        let members = db
-            .fetch_members(server_id, &user_ids)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect();
+        let db_users = db.fetch_users(&user_ids).await?;
+        let members =
+            Member::into_models(db.fetch_members(server_id, &user_ids).await?, &db_users).await;
+        let users = User::into_known_many(db_users, user).await;
 
         Ok((users, members))
     }

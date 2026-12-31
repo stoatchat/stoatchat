@@ -26,6 +26,7 @@ pub async fn fetch(
     }
 
     let member = member_id.as_member(db, &server.id).await?;
+    let member_user = db.fetch_user(&member.id.user).await?;
     if let Some(true) = roles {
         Ok(Json(v0::MemberResponse::MemberWithRoles {
             roles: server
@@ -34,9 +35,11 @@ pub async fn fetch(
                 .filter(|(k, _)| member.roles.contains(k))
                 .map(|(k, v)| (k, v.into()))
                 .collect(),
-            member: member.into(),
+            member: member.into_model(&member_user).await,
         }))
     } else {
-        Ok(Json(v0::MemberResponse::Member(member.into())))
+        Ok(Json(v0::MemberResponse::Member(
+            member.into_model(&member_user).await,
+        )))
     }
 }
