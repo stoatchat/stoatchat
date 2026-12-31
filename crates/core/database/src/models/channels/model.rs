@@ -425,6 +425,11 @@ impl Channel {
         }
     }
 
+    /// Whether this is a direct message with the official system account
+    pub fn is_system_dm(&self) -> bool {
+        matches!(self, Channel::DirectMessage { recipients, .. } if recipients.iter().any(|id| id == v0::SYSTEM_USER_ID))
+    }
+
     /// Clone this channel's server id
     pub fn server(&self) -> Option<&str> {
         match self {
