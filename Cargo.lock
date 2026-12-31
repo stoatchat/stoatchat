@@ -7469,6 +7469,7 @@ dependencies = [
  "sentry-anyhow",
  "serde",
  "tokio",
+ "url",
 ]
 
 [[package]]

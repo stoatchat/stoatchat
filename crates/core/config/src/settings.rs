@@ -163,6 +163,38 @@ pub struct PushVapid {
     pub queue: String,
     pub private_key: String,
     pub public_key: String,
+    /// Push service hosts we will deliver to, a leading `*.` matches subdomains
+    pub allowed_hosts: Vec<String>,
+}
+
+impl PushVapid {
+    /// Whether an endpoint is an https URL on an allowed push service
+    pub fn is_allowed_endpoint(&self, endpoint: &str) -> bool {
+        let Ok(url) = url::Url::parse(endpoint) else {
+            return false;
+        };
+
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return false;
+        }
+
+        let Some(url::Host::Domain(host)) = url.host() else {
+            return false;
+        };
+
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| match allowed.strip_prefix("*.") {
+                Some(suffix) => host
+                    .strip_suffix(suffix)
+                    .is_some_and(|rest| rest.ends_with('.')),
+                None => host == allowed,
+            })
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
