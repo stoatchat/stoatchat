@@ -586,7 +586,7 @@ mod test {
         user.update(
             &harness.db,
             revolt_database::PartialUser {
-                indicator: Some(v0::UserIndicator::Placeholder1),
+                indicator: Some(v0::UserIndicator::Fiddling),
                 ..Default::default()
             },
             vec![],
@@ -609,7 +609,7 @@ mod test {
         let EventV1::UserUpdate { data, clear, .. } = events.wait_for_event(is_update).await else {
             unreachable!()
         };
-        assert_eq!(data.indicator, Some(v0::UserIndicator::Placeholder1));
+        assert_eq!(data.indicator, Some(v0::UserIndicator::Fiddling));
         assert!(clear.is_empty());
 
         // Revoke clears it

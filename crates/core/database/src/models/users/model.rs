@@ -1511,7 +1511,7 @@ mod tests {
         let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub.clone()]);
         assert!(system_user.entitlement_badges().await.is_empty());
 
-        let indicator = Some(UserIndicator::Placeholder1);
+        let indicator = Some(UserIndicator::Fiddling);
 
         let mut user = make_user(ulid::Ulid::new().to_string(), None, vec![sub.clone()]);
         user.indicator = indicator;

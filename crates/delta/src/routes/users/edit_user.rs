@@ -202,7 +202,7 @@ mod test {
             .await;
         assert_eq!(response.status(), Status::Ok);
         let edited: v0::User = response.into_json().await.unwrap();
-        assert_eq!(edited.indicator, Some(v0::UserIndicator::Placeholder1));
+        assert_eq!(edited.indicator, Some(v0::UserIndicator::Fiddling));
 
         grant(&harness, &user.id, Timestamp::UNIX_EPOCH, 2).await;
 
@@ -225,7 +225,7 @@ mod test {
             .dispatch()
             .await;
         let fetched: v0::User = response.into_json().await.unwrap();
-        assert_eq!(fetched.indicator, Some(v0::UserIndicator::Placeholder1));
+        assert_eq!(fetched.indicator, Some(v0::UserIndicator::Fiddling));
     }
 
     #[rocket::async_test]
@@ -243,6 +243,6 @@ mod test {
             .await;
         assert_eq!(response.status(), Status::Ok);
         let edited: v0::User = response.into_json().await.unwrap();
-        assert_eq!(edited.indicator, Some(v0::UserIndicator::Placeholder1));
+        assert_eq!(edited.indicator, Some(v0::UserIndicator::Fiddling));
     }
 }
