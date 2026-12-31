@@ -50,7 +50,11 @@ pub async fn create_account(
     // If required, fetch valid invite
     let invite = if config().await.api.registration.invite_only {
         if let Some(invite) = data.invite {
-            Some(db.fetch_account_invite(&invite).await?)
+            let invite = db.fetch_account_invite(&invite).await?;
+            if invite.used {
+                return Err(create_error!(InvalidInvite));
+            }
+            Some(invite)
         } else {
             return Err(create_error!(MissingInvite));
         }
