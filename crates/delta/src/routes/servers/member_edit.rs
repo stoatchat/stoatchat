@@ -351,3 +351,129 @@ pub async fn edit(
 
     Ok(Json(member.into_model(&target_user).await))
 }
+
+#[cfg(test)]
+mod test {
+    use revolt_database::{
+        Entitlement, Member,
+        iso8601_timestamp::{Duration, Timestamp},
+    };
+    use revolt_models::v0;
+    use rocket::http::{Header, Status};
+
+    use crate::{rocket, util::test::TestHarness};
+
+    async fn grant(harness: &TestHarness, user_id: &str, expires_at: Timestamp, revision: i64) {
+        harness
+            .db
+            .set_user_entitlement(
+                user_id,
+                &Entitlement {
+                    key: v0::EntitlementKey::UpcomingSubscription,
+                    expires_at,
+                    revision,
+                    source: "test".to_string(),
+                    since: Timestamp::now_utc(),
+                    updated_at: Timestamp::now_utc(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[rocket::async_test]
+    async fn member_indicator_requires_entitlement_and_hides_when_lost() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (server, _) = harness.new_server(&user).await;
+        Member::create(&harness.db, &server, &user, None)
+            .await
+            .unwrap();
+        let token = Header::new("x-session-token", session.token.to_string());
+        let route = format!("/servers/{}/members/{}", server.id, user.id);
+
+        let response = harness
+            .client
+            .patch(&route)
+            .header(token.clone())
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::PaymentRequired);
+        drop(response);
+
+        let future = Timestamp::now_utc().checked_add(Duration::days(30)).unwrap();
+        grant(&harness, &user.id, future, 1).await;
+
+        let response = harness
+            .client
+            .patch(&route)
+            .header(token.clone())
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        let edited: v0::Member = response.into_json().await.unwrap();
+        assert_eq!(edited.indicator, Some(v0::UserIndicator::Fiddling));
+
+        grant(&harness, &user.id, Timestamp::UNIX_EPOCH, 2).await;
+
+        let response = harness
+            .client
+            .get(&route)
+            .header(token.clone())
+            .dispatch()
+            .await;
+        let fetched: v0::Member = response.into_json().await.unwrap();
+        assert_eq!(fetched.indicator, None);
+
+        let response = harness
+            .client
+            .get(format!("/servers/{}/members", server.id))
+            .header(token.clone())
+            .dispatch()
+            .await;
+        let all: v0::AllMemberResponse = response.into_json().await.unwrap();
+        assert!(all.members.iter().all(|member| member.indicator.is_none()));
+
+        // Stored value comes back when re-granted
+        grant(&harness, &user.id, future, 3).await;
+
+        let response = harness
+            .client
+            .get(&route)
+            .header(token)
+            .dispatch()
+            .await;
+        let fetched: v0::Member = response.into_json().await.unwrap();
+        assert_eq!(fetched.indicator, Some(v0::UserIndicator::Fiddling));
+    }
+
+    #[rocket::async_test]
+    async fn member_indicator_is_self_only() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (_, _, other_user) = harness.new_user().await;
+        let (server, _) = harness.new_server(&user).await;
+        Member::create(&harness.db, &server, &user, None)
+            .await
+            .unwrap();
+        Member::create(&harness.db, &server, &other_user, None)
+            .await
+            .unwrap();
+
+        let future = Timestamp::now_utc().checked_add(Duration::days(30)).unwrap();
+        grant(&harness, &user.id, future, 1).await;
+        grant(&harness, &other_user.id, future, 1).await;
+
+        // Even the server owner can't set another member's indicator
+        let response = harness
+            .client
+            .patch(format!("/servers/{}/members/{}", server.id, other_user.id))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::BadRequest);
+    }
+}
