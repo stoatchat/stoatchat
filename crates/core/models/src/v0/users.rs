@@ -106,6 +106,9 @@ pub enum UserIndicator {
     Generating = 2,
     Thinking = 3,
     Pondering = 4,
+    Hollering = 5,
+    Hypothethesising = 6,
+    Gabbing = 7,
 }
 
 auto_derived!(
