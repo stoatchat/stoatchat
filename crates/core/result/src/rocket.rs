@@ -131,6 +131,8 @@ impl<'r> Responder<'r, 'static> for Error {
             ErrorType::DisallowedMFAMethod => Status::BadRequest,
             ErrorType::OperationFailed => Status::InternalServerError,
             ErrorType::IncorrectData { .. } => Status::BadRequest,
+
+            ErrorType::MissingEntitlement { .. } => Status::PaymentRequired,
         };
 
         // Serialize the error data structure into JSON.

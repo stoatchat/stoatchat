@@ -10,7 +10,7 @@ repository = "https://github.com/stoatchat/stoatchat"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-serde = ["dep:serde", "revolt-permissions/serde", "indexmap/serde"]
+serde = ["dep:serde", "dep:serde_repr", "revolt-permissions/serde", "indexmap/serde"]
 schemas = ["dep:schemars", "revolt-permissions/schemas"]
 utoipa = ["dep:utoipa"]
 validator = ["dep:validator"]
@@ -36,11 +36,12 @@ rocket = { workspace = true, optional = true }
 # Serialisation
 revolt_optional_struct = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+serde_repr = { workspace = true, optional = true }
 iso8601-timestamp = { workspace = true, features = ["schema", "bson"] }
 
 # Spec Generation
 schemars = { workspace = true, features = ["indexmap2"], optional = true }
-utoipa = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true, features = ["repr"] }
 serde_json = { workspace = true }
 
 # Validation

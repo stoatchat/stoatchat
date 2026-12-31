@@ -18,7 +18,7 @@ use crate::util::entitlement_issuer::EntitlementIssuer;
 ///
 /// A time in the past for `expires_at` revokes the entitlement. An applied
 /// write sends the user an `EntitlementsUpdate` event, and a `UserUpdate`
-/// event if it changes the user's public entitlement badges.
+/// event if it changes the user's public entitlement badges or visible indicator.
 ///
 /// This is intentionally left out of the OpenAPI docs.
 /// It uses the config key api.entitlements.issuers to determine access. This is intended for server to server communication.
@@ -51,6 +51,7 @@ pub async fn set_entitlement(
         })?;
 
     if let Some(mut previous) = previous {
+        let indicator_before = previous.visible_indicator().await;
         let badge_changed = if key.has_badge() {
             let previous_badges = previous.entitlement_badges().await;
             let entitlements = previous.entitlements.get_or_insert_with(Vec::new);
@@ -73,11 +74,23 @@ pub async fn set_entitlement(
         .p(user_id.to_string())
         .await;
 
-        if badge_changed {
+        let indicator_after = user.visible_indicator().await;
+        let indicator_changed = indicator_before != indicator_after;
+
+        if badge_changed || indicator_changed {
+            let clear = if indicator_changed && indicator_after.is_none() {
+                vec![v0::FieldsUser::Indicator]
+            } else {
+                vec![]
+            };
+
             EventV1::UserUpdate {
                 id: user_id.to_string(),
-                data: v0::PartialUser::default(),
-                clear: vec![],
+                data: v0::PartialUser {
+                    indicator: indicator_after.filter(|_| indicator_changed),
+                    ..Default::default()
+                },
+                clear,
                 event_id: Some(ulid::Ulid::new().to_string()),
             }
             .p(user_id.to_string())
@@ -564,5 +577,76 @@ mod test {
         )
         .await;
         assert!(bot_event.is_err());
+    }
+
+    #[rocket::async_test]
+    async fn indicator_change_emits_user_update() {
+        let harness = TestHarness::new().await;
+        let (_, _, mut user) = harness.new_user().await;
+        user.update(
+            &harness.db,
+            revolt_database::PartialUser {
+                indicator: Some(v0::UserIndicator::Placeholder1),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let put = |expires_at, revision| {
+            harness
+                .client
+                .put(route(&user.id))
+                .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+                .json(&body(expires_at, revision))
+        };
+        let is_update = |event: &EventV1| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id);
+
+        // Grant reveals the stored indicator
+        let mut events = PubSubTestHelper::new(&user.id).await;
+        assert_eq!(put(in_days(30), 1).dispatch().await.status(), Status::Ok);
+        let EventV1::UserUpdate { data, clear, .. } = events.wait_for_event(is_update).await else {
+            unreachable!()
+        };
+        assert_eq!(data.indicator, Some(v0::UserIndicator::Placeholder1));
+        assert!(clear.is_empty());
+
+        // Revoke clears it
+        let mut events = PubSubTestHelper::new(&user.id).await;
+        assert_eq!(put(Timestamp::UNIX_EPOCH, 2).dispatch().await.status(), Status::Ok);
+        let EventV1::UserUpdate { data, clear, .. } = events.wait_for_event(is_update).await else {
+            unreachable!()
+        };
+        assert_eq!(data.indicator, None);
+        assert_eq!(clear, vec![v0::FieldsUser::Indicator]);
+    }
+
+    #[rocket::async_test]
+    async fn grant_without_indicator_does_not_set_one() {
+        let harness = TestHarness::new().await;
+        let (_, _, user) = harness.new_user().await;
+
+        let mut events = PubSubTestHelper::new(&user.id).await;
+        let response = harness
+            .client
+            .put(route(&user.id))
+            .header(Header::new("Authorization", format!("Bearer {SECRET}")))
+            .json(&body(in_days(30), 1))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        drop(response);
+
+        let EventV1::UserUpdate { data, clear, .. } = events
+            .wait_for_event(
+                |event| matches!(event, EventV1::UserUpdate { id, .. } if id == &user.id),
+            )
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(data.indicator, None);
+        assert!(clear.is_empty());
     }
 }

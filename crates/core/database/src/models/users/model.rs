@@ -165,6 +165,9 @@ auto_derived_partial!(
         /// Entitlements granted by external issuers
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub entitlements: Option<Vec<Entitlement>>,
+
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub indicator: Option<v0::UserIndicator>,
     },
     "PartialUser"
 );
@@ -179,6 +182,7 @@ auto_derived!(
         ProfileBackground,
         DisplayName,
         Pronouns,
+        Indicator,
 
         // internal fields
         Suspension,
@@ -345,6 +349,7 @@ impl Default for User {
             ratelimit_overrides: Default::default(),
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: Default::default(),
+            indicator: Default::default(),
         }
     }
 }
@@ -510,6 +515,19 @@ impl User {
             .iter()
             .flatten()
             .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
+    }
+
+    /// Indicator, if this is a bot or the user still holds the entitlement for it
+    pub async fn visible_indicator(&self) -> Option<v0::UserIndicator> {
+        if self.bot.is_some()
+            || self
+                .has_entitlement(EntitlementKey::UpcomingSubscription)
+                .await
+        {
+            self.indicator
+        } else {
+            None
+        }
     }
 
     /// Public badges derived from this user's active entitlements
@@ -1012,6 +1030,7 @@ impl User {
             }
             FieldsUser::DisplayName => self.display_name = None,
             FieldsUser::Pronouns => self.pronouns = None,
+            FieldsUser::Indicator => self.indicator = None,
             FieldsUser::Suspension => self.suspended_until = None,
             FieldsUser::None => {}
         }
@@ -1407,15 +1426,15 @@ mod tests {
     async fn entitlement_badges_reflect_active_subscription() {
         use crate::{BotInformation, Entitlement};
         use iso8601_timestamp::{Duration, Timestamp};
-        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID};
+        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID, UserIndicator};
 
         let now = Timestamp::now_utc();
         let future = now.checked_add(Duration::days(30)).unwrap();
         let past = Timestamp::UNIX_EPOCH;
         let since = now.checked_sub(Duration::days(90)).unwrap();
 
-        let make_user = |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| {
-            User {
+        let make_user =
+            |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| User {
                 id,
                 username: "Test".to_string(),
                 discriminator: "0001".to_string(),
@@ -1433,8 +1452,8 @@ mod tests {
                 suspended_until: None,
                 last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
                 entitlements: Some(entitlements),
-            }
-        };
+                indicator: None,
+            };
 
         let sub = Entitlement {
             key: EntitlementKey::UpcomingSubscription,
@@ -1489,7 +1508,34 @@ mod tests {
         assert!(bot_user.entitlement_badges().await.is_empty());
 
         // System user does not receive entitlement badges
-        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub]);
+        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub.clone()]);
         assert!(system_user.entitlement_badges().await.is_empty());
+
+        let indicator = Some(UserIndicator::Placeholder1);
+
+        let mut user = make_user(ulid::Ulid::new().to_string(), None, vec![sub.clone()]);
+        user.indicator = indicator;
+        assert_eq!(user.visible_indicator().await, indicator);
+
+        let mut expired_user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![Entitlement {
+                expires_at: past,
+                ..sub
+            }],
+        );
+        expired_user.indicator = indicator;
+        assert_eq!(expired_user.visible_indicator().await, None);
+
+        let mut bot_user = make_user(
+            ulid::Ulid::new().to_string(),
+            Some(BotInformation {
+                owner: ulid::Ulid::new().to_string(),
+            }),
+            vec![],
+        );
+        bot_user.indicator = indicator;
+        assert_eq!(bot_user.visible_indicator().await, indicator);
     }
 }

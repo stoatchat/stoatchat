@@ -675,7 +675,9 @@ impl From<crate::NotificationSettingPreference> for NotificationSettingPreferenc
             crate::NotificationSettingPreference::AllMessages => {
                 NotificationSettingPreference::AllMessages
             }
-            crate::NotificationSettingPreference::Mentions => NotificationSettingPreference::Mentions,
+            crate::NotificationSettingPreference::Mentions => {
+                NotificationSettingPreference::Mentions
+            }
             crate::NotificationSettingPreference::None => NotificationSettingPreference::None,
         }
     }
@@ -687,7 +689,9 @@ impl From<NotificationSettingPreference> for crate::NotificationSettingPreferenc
             NotificationSettingPreference::AllMessages => {
                 crate::NotificationSettingPreference::AllMessages
             }
-            NotificationSettingPreference::Mentions => crate::NotificationSettingPreference::Mentions,
+            NotificationSettingPreference::Mentions => {
+                crate::NotificationSettingPreference::Mentions
+            }
             NotificationSettingPreference::None => crate::NotificationSettingPreference::None,
         }
     }
@@ -1158,6 +1162,7 @@ impl crate::User {
         };
 
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1198,6 +1203,7 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship,
             id: self.id,
+            indicator,
         }
     }
 
@@ -1233,6 +1239,7 @@ impl crate::User {
         };
 
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1261,12 +1268,14 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship,
             id: self.id,
+            indicator,
         }
     }
 
     /// Convert user object into user model without presence information
     pub async fn into_known_static(self, is_online: bool) -> User {
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1290,11 +1299,13 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship: RelationshipStatus::None, // events client will populate this from cache
             id: self.id,
+            indicator,
         }
     }
 
     pub async fn into_self(self, force_online: bool) -> User {
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1326,6 +1337,7 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship: RelationshipStatus::User,
             id: self.id,
+            indicator,
         }
     }
 
@@ -1365,6 +1377,7 @@ impl From<User> for crate::User {
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: None,
+            indicator: value.indicator,
         }
     }
 }
@@ -1391,6 +1404,7 @@ impl From<crate::PartialUser> for PartialUser {
             relationship: None,
             online: None,
             id: value.id,
+            indicator: value.indicator,
         }
     }
 }
@@ -1405,6 +1419,7 @@ impl From<FieldsUser> for crate::FieldsUser {
             FieldsUser::StatusText => crate::FieldsUser::StatusText,
             FieldsUser::DisplayName => crate::FieldsUser::DisplayName,
             FieldsUser::Pronouns => crate::FieldsUser::Pronouns,
+            FieldsUser::Indicator => crate::FieldsUser::Indicator,
 
             FieldsUser::Internal => crate::FieldsUser::None,
         }
@@ -1421,6 +1436,7 @@ impl From<crate::FieldsUser> for FieldsUser {
             crate::FieldsUser::StatusText => FieldsUser::StatusText,
             crate::FieldsUser::DisplayName => FieldsUser::DisplayName,
             crate::FieldsUser::Pronouns => FieldsUser::Pronouns,
+            crate::FieldsUser::Indicator => FieldsUser::Indicator,
 
             crate::FieldsUser::Suspension => FieldsUser::Internal,
             crate::FieldsUser::None => FieldsUser::Internal,
