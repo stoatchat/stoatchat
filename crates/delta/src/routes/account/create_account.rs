@@ -50,7 +50,11 @@ pub async fn create_account(
     // If required, fetch valid invite
     let invite = if config().await.api.registration.invite_only {
         if let Some(invite) = data.invite {
-            Some(db.fetch_account_invite(&invite).await?)
+            let invite = db.fetch_account_invite(&invite).await?;
+            if invite.used {
+                return Err(create_error!(InvalidInvite));
+            }
+            Some(invite)
         } else {
             return Err(create_error!(MissingInvite));
         }
@@ -226,6 +230,60 @@ mod tests {
             .expect("`Invite`");
 
         assert!(invite.used);
+    }
+
+    #[rocket::async_test]
+    async fn fail_reused_invite() {
+        overwrite_config(|config| config.api.registration.invite_only = true).await;
+
+        let harness = TestHarness::new().await;
+
+        let invite = AccountInvite {
+            id: "reused_invite".to_string(),
+            used: false,
+            claimed_by: None,
+        };
+
+        invite.save(&harness.db).await.unwrap();
+
+        let res = harness
+            .client
+            .post("/auth/account/create")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "email": "fail_reused_invite_1@validemail.com",
+                    "password": "valid password",
+                    "invite": "reused_invite"
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::NoContent);
+        drop(res);
+
+        let res = harness
+            .client
+            .post("/auth/account/create")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "email": "fail_reused_invite_2@validemail.com",
+                    "password": "valid password",
+                    "invite": "reused_invite"
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(matches!(
+            res.into_json::<Error>().await.unwrap().error_type,
+            ErrorType::InvalidInvite,
+        ));
     }
 
     #[rocket::async_test]
