@@ -48,6 +48,9 @@ auto_derived_partial!(
         /// Whether the member is server-wide voice deafened
         #[serde(skip_serializing_if = "is_true", default = "default_true")]
         pub can_receive: bool,
+
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub indicator: Option<revolt_models::v0::UserIndicator>,
         // This value only exists in the database, not the models.
         // If it is not-None, the database layer should return None to member fetching queries.
         // pub pending_deletion_at: Option<Timestamp>
@@ -76,6 +79,7 @@ auto_derived!(
         CanPublish,
         JoinedAt,
         VoiceChannel,
+        Indicator,
     }
 
     /// Member removal intention
@@ -98,6 +102,7 @@ impl Default for Member {
             timeout: None,
             can_publish: true,
             can_receive: true,
+            indicator: None,
         }
     }
 }
@@ -169,7 +174,7 @@ impl Member {
         EventV1::ServerMemberJoin {
             id: server.id.clone(),
             user: user.id.clone(),
-            member: member.clone().into(),
+            member: member.clone().into_model(user).await,
         }
         .p(server.id.clone())
         .await;
@@ -242,6 +247,7 @@ impl Member {
             FieldsMember::CanReceive => self.can_receive = true,
             FieldsMember::CanPublish => self.can_publish = true,
             FieldsMember::VoiceChannel => {}
+            FieldsMember::Indicator => self.indicator = None,
         }
     }
 
@@ -256,6 +262,7 @@ impl Member {
                 (FieldsMember::Avatar) avatar,
                 (FieldsMember::Timeout) timeout,
                 (FieldsMember::Pronouns) pronouns,
+                (FieldsMember::Indicator) indicator,
                 ((default) FieldsMember::Roles) roles,
                 ((default) FieldsMember::CanPublish) can_publish,
                 ((default) FieldsMember::CanReceive) can_receive,

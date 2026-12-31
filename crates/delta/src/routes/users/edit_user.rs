@@ -1,9 +1,9 @@
 use revolt_database::FieldsUser;
-use revolt_database::{util::reference::Reference, Database, File, PartialUser, User};
-use revolt_models::v0;
-use revolt_result::{create_error, Result};
-use rocket::serde::json::Json;
+use revolt_database::{Database, File, PartialUser, User, util::reference::Reference};
+use revolt_models::v0::{self, EntitlementKey};
+use revolt_result::{Result, create_error};
 use rocket::State;
+use rocket::serde::json::Json;
 use validator::Validate;
 
 /// # Edit User
@@ -17,7 +17,7 @@ pub async fn edit(
     target: Reference<'_>,
     data: Json<v0::DataEditUser>,
 ) -> Result<Json<v0::User>> {
-    let data = data.into_inner();
+    let data: v0::DataEditUser = data.into_inner();
     data.validate().map_err(|error| {
         create_error!(FailedValidation {
             error: error.to_string()
@@ -46,6 +46,12 @@ pub async fn edit(
         user = target_user;
     }
 
+    if data.indicator.is_some() && !user.can_use_indicator().await {
+        return Err(create_error!(MissingEntitlement {
+            entitlement: EntitlementKey::UpcomingSubscription.id().to_string()
+        }));
+    }
+
     // Exit out early if nothing is changed
     if data.display_name.is_none()
         && data.pronouns.is_none()
@@ -54,6 +60,7 @@ pub async fn edit(
         && data.avatar.is_none()
         && data.badges.is_none()
         && data.flags.is_none()
+        && data.indicator.is_none()
         && data.remove.is_empty()
     {
         return Ok(Json(user.into_self(false).await));
@@ -84,6 +91,7 @@ pub async fn edit(
         pronouns: data.pronouns,
         badges: data.badges,
         flags: data.flags,
+        indicator: data.indicator,
         ..Default::default()
     };
 
@@ -129,4 +137,106 @@ pub async fn edit(
     .await?;
 
     Ok(Json(user.into_self(false).await))
+}
+
+#[cfg(test)]
+mod test {
+    use revolt_database::{
+        Entitlement,
+        iso8601_timestamp::{Duration, Timestamp},
+    };
+    use revolt_models::v0;
+    use rocket::http::{Header, Status};
+
+    use crate::{rocket, util::test::TestHarness};
+
+    async fn grant(harness: &TestHarness, user_id: &str, expires_at: Timestamp, revision: i64) {
+        harness
+            .db
+            .set_user_entitlement(
+                user_id,
+                &Entitlement {
+                    key: v0::EntitlementKey::UpcomingSubscription,
+                    expires_at,
+                    revision,
+                    source: "test".to_string(),
+                    since: Timestamp::now_utc(),
+                    updated_at: Timestamp::now_utc(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[rocket::async_test]
+    async fn indicator_requires_entitlement_and_hides_when_lost() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let token = Header::new("x-session-token", session.token.to_string());
+
+        let response = harness
+            .client
+            .patch("/users/@me")
+            .header(token.clone())
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::PaymentRequired);
+        drop(response);
+
+        let future = Timestamp::now_utc().checked_add(Duration::days(30)).unwrap();
+        grant(&harness, &user.id, future, 1).await;
+
+        let response = harness
+            .client
+            .patch("/users/@me")
+            .header(token.clone())
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        let edited: v0::User = response.into_json().await.unwrap();
+        assert_eq!(edited.indicator, Some(v0::UserIndicator::Fiddling));
+
+        grant(&harness, &user.id, Timestamp::UNIX_EPOCH, 2).await;
+
+        let response = harness
+            .client
+            .get(format!("/users/{}", user.id))
+            .header(token.clone())
+            .dispatch()
+            .await;
+        let fetched: v0::User = response.into_json().await.unwrap();
+        assert_eq!(fetched.indicator, None);
+
+        // Stored value comes back when re-granted
+        grant(&harness, &user.id, future, 3).await;
+
+        let response = harness
+            .client
+            .get("/users/@me")
+            .header(token)
+            .dispatch()
+            .await;
+        let fetched: v0::User = response.into_json().await.unwrap();
+        assert_eq!(fetched.indicator, Some(v0::UserIndicator::Fiddling));
+    }
+
+    #[rocket::async_test]
+    async fn bots_always_have_indicator() {
+        let harness = TestHarness::new().await;
+        let (_, session, user) = harness.new_user().await;
+        let (_, bot_user) = harness.new_bot(&user).await;
+
+        let response = harness
+            .client
+            .patch(format!("/users/{}", bot_user.id))
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .json(&serde_json::json!({ "indicator": 1 }))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        let edited: v0::User = response.into_json().await.unwrap();
+        assert_eq!(edited.indicator, Some(v0::UserIndicator::Fiddling));
+    }
 }

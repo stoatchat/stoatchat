@@ -165,6 +165,9 @@ auto_derived_partial!(
         /// Entitlements granted by external issuers
         #[serde(skip_serializing_if = "Option::is_none", default)]
         pub entitlements: Option<Vec<Entitlement>>,
+
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub indicator: Option<v0::UserIndicator>,
     },
     "PartialUser"
 );
@@ -179,6 +182,7 @@ auto_derived!(
         ProfileBackground,
         DisplayName,
         Pronouns,
+        Indicator,
 
         // internal fields
         Suspension,
@@ -476,6 +480,7 @@ impl Default for User {
             ratelimit_overrides: Default::default(),
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: Default::default(),
+            indicator: Default::default(),
         }
     }
 }
@@ -699,6 +704,23 @@ impl User {
             .any(|entitlement| entitlement.key == key && entitlement.expires_at > now)
     }
 
+    /// Whether this user/bot may set and show indicators
+    pub async fn can_use_indicator(&self) -> bool {
+        self.bot.is_some()
+            || self
+                .has_entitlement(EntitlementKey::UpcomingSubscription)
+                .await
+    }
+
+    /// Indicator, if this user may currently show it
+    pub async fn visible_indicator(&self) -> Option<v0::UserIndicator> {
+        if self.can_use_indicator().await {
+            self.indicator
+        } else {
+            None
+        }
+    }
+
     /// Public badges derived from this user's active entitlements
     ///
     /// Bots and the system user do not receive entitlement badges.
@@ -849,15 +871,19 @@ impl User {
         perspective: &User,
         ids: &[String],
     ) -> Result<Vec<v0::User>> {
-        let online_ids = filter_online(ids).await;
+        Ok(User::into_known_many(db.fetch_users(ids).await?, perspective).await)
+    }
 
-        Ok(
-            join_all(db.fetch_users(ids).await?.into_iter().map(|user| async {
-                let is_online = online_ids.contains(&user.id);
-                user.into_known(perspective, is_online).await
-            }))
-            .await,
-        )
+    /// Convert already-fetched users as mutuals from `perspective`
+    pub async fn into_known_many(users: Vec<User>, perspective: &User) -> Vec<v0::User> {
+        let ids: Vec<String> = users.iter().map(|user| user.id.clone()).collect();
+        let online_ids = filter_online(&ids).await;
+
+        join_all(users.into_iter().map(|user| async {
+            let is_online = online_ids.contains(&user.id);
+            user.into_known(perspective, is_online).await
+        }))
+        .await
     }
 
     /// Find a free discriminator for a given username
@@ -1199,6 +1225,7 @@ impl User {
             }
             FieldsUser::DisplayName => self.display_name = None,
             FieldsUser::Pronouns => self.pronouns = None,
+            FieldsUser::Indicator => self.indicator = None,
             FieldsUser::Suspension => self.suspended_until = None,
             FieldsUser::None => {}
         }
@@ -1640,15 +1667,15 @@ mod tests {
     async fn entitlement_badges_reflect_active_subscription() {
         use crate::{BotInformation, Entitlement};
         use iso8601_timestamp::{Duration, Timestamp};
-        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID};
+        use revolt_models::v0::{EntitlementBadge, EntitlementKey, SYSTEM_USER_ID, UserIndicator};
 
         let now = Timestamp::now_utc();
         let future = now.checked_add(Duration::days(30)).unwrap();
         let past = Timestamp::UNIX_EPOCH;
         let since = now.checked_sub(Duration::days(90)).unwrap();
 
-        let make_user = |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| {
-            User {
+        let make_user =
+            |id: String, bot: Option<BotInformation>, entitlements: Vec<Entitlement>| User {
                 id,
                 username: "Test".to_string(),
                 discriminator: "0001".to_string(),
@@ -1666,8 +1693,8 @@ mod tests {
                 suspended_until: None,
                 last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
                 entitlements: Some(entitlements),
-            }
-        };
+                indicator: None,
+            };
 
         let sub = Entitlement {
             key: EntitlementKey::UpcomingSubscription,
@@ -1722,7 +1749,34 @@ mod tests {
         assert!(bot_user.entitlement_badges().await.is_empty());
 
         // System user does not receive entitlement badges
-        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub]);
+        let system_user = make_user(SYSTEM_USER_ID.to_string(), None, vec![sub.clone()]);
         assert!(system_user.entitlement_badges().await.is_empty());
+
+        let indicator = Some(UserIndicator::Fiddling);
+
+        let mut user = make_user(ulid::Ulid::new().to_string(), None, vec![sub.clone()]);
+        user.indicator = indicator;
+        assert_eq!(user.visible_indicator().await, indicator);
+
+        let mut expired_user = make_user(
+            ulid::Ulid::new().to_string(),
+            None,
+            vec![Entitlement {
+                expires_at: past,
+                ..sub
+            }],
+        );
+        expired_user.indicator = indicator;
+        assert_eq!(expired_user.visible_indicator().await, None);
+
+        let mut bot_user = make_user(
+            ulid::Ulid::new().to_string(),
+            Some(BotInformation {
+                owner: ulid::Ulid::new().to_string(),
+            }),
+            vec![],
+        );
+        bot_user.indicator = indicator;
+        assert_eq!(bot_user.visible_indicator().await, indicator);
     }
 }

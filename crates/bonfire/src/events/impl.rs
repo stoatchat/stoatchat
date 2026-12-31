@@ -301,6 +301,12 @@ impl State {
             .map(|x| (x.id().to_string(), x))
             .collect();
 
+        let members = if fields.members {
+            Some(Member::into_models(members, users.iter().chain([&user])).await)
+        } else {
+            None
+        };
+
         // Make all users appear from our perspective.
         let mut users: Vec<v0::User> = join_all(users.into_iter().map(|other_user| async {
             let is_online = online_ids.contains(&other_user.id);
@@ -343,11 +349,7 @@ impl State {
             } else {
                 None
             },
-            members: if fields.members {
-                Some(members.into_iter().map(Into::into).collect())
-            } else {
-                None
-            },
+            members,
             voice_states,
 
             emojis,

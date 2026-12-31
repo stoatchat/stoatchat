@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use iso8601_timestamp::Timestamp;
 use revolt_models::v0::*;
 use revolt_permissions::{UserPermission, calculate_user_permissions};
@@ -675,7 +677,9 @@ impl From<crate::NotificationSettingPreference> for NotificationSettingPreferenc
             crate::NotificationSettingPreference::AllMessages => {
                 NotificationSettingPreference::AllMessages
             }
-            crate::NotificationSettingPreference::Mentions => NotificationSettingPreference::Mentions,
+            crate::NotificationSettingPreference::Mentions => {
+                NotificationSettingPreference::Mentions
+            }
             crate::NotificationSettingPreference::None => NotificationSettingPreference::None,
         }
     }
@@ -687,7 +691,9 @@ impl From<NotificationSettingPreference> for crate::NotificationSettingPreferenc
             NotificationSettingPreference::AllMessages => {
                 crate::NotificationSettingPreference::AllMessages
             }
-            NotificationSettingPreference::Mentions => crate::NotificationSettingPreference::Mentions,
+            NotificationSettingPreference::Mentions => {
+                crate::NotificationSettingPreference::Mentions
+            }
             NotificationSettingPreference::None => crate::NotificationSettingPreference::None,
         }
     }
@@ -748,18 +754,50 @@ impl From<crate::ServerBan> for ServerBan {
     }
 }
 
-impl From<crate::Member> for Member {
-    fn from(value: crate::Member) -> Self {
+impl crate::Member {
+    /// Convert into the API model; `user` must be this member's user
+    pub async fn into_model(self, user: &crate::User) -> Member {
+        debug_assert_eq!(self.id.user, user.id);
+        let can_use_indicator = user.can_use_indicator().await;
+        self.into_model_with(can_use_indicator)
+    }
+
+    /// Convert many members, matching each to its user in `users`
+    ///
+    /// A member whose user is missing from `users` has its indicator hidden.
+    pub async fn into_models<'a>(
+        members: Vec<crate::Member>,
+        users: impl IntoIterator<Item = &'a crate::User>,
+    ) -> Vec<Member> {
+        let users: HashMap<&str, &crate::User> =
+            users.into_iter().map(|user| (user.id.as_str(), user)).collect();
+
+        let mut models = Vec::with_capacity(members.len());
+        for member in members {
+            let can_use_indicator = match users.get(member.id.user.as_str()) {
+                Some(user) => user.can_use_indicator().await,
+                None => false,
+            };
+            models.push(member.into_model_with(can_use_indicator));
+        }
+
+        models
+    }
+
+    fn into_model_with(self, can_use_indicator: bool) -> Member {
+        let indicator = self.indicator.filter(|_| can_use_indicator);
+
         Member {
-            id: value.id.into(),
-            joined_at: value.joined_at,
-            nickname: value.nickname,
-            pronouns: value.pronouns,
-            avatar: value.avatar.map(|f| f.into()),
-            roles: value.roles,
-            timeout: value.timeout,
-            can_publish: value.can_publish,
-            can_receive: value.can_receive,
+            id: self.id.into(),
+            joined_at: self.joined_at,
+            nickname: self.nickname,
+            pronouns: self.pronouns,
+            avatar: self.avatar.map(|f| f.into()),
+            roles: self.roles,
+            timeout: self.timeout,
+            can_publish: self.can_publish,
+            can_receive: self.can_receive,
+            indicator,
         }
     }
 }
@@ -776,6 +814,7 @@ impl From<Member> for crate::Member {
             timeout: value.timeout,
             can_publish: value.can_publish,
             can_receive: value.can_receive,
+            indicator: value.indicator,
         }
     }
 }
@@ -792,6 +831,7 @@ impl From<crate::PartialMember> for PartialMember {
             timeout: value.timeout,
             can_publish: value.can_publish,
             can_receive: value.can_receive,
+            indicator: value.indicator,
         }
     }
 }
@@ -808,6 +848,7 @@ impl From<PartialMember> for crate::PartialMember {
             timeout: value.timeout,
             can_publish: value.can_publish,
             can_receive: value.can_receive,
+            indicator: value.indicator,
         }
     }
 }
@@ -842,6 +883,7 @@ impl From<crate::FieldsMember> for FieldsMember {
             crate::FieldsMember::CanPublish => FieldsMember::CanPublish,
             crate::FieldsMember::JoinedAt => FieldsMember::JoinedAt,
             crate::FieldsMember::VoiceChannel => FieldsMember::VoiceChannel,
+            crate::FieldsMember::Indicator => FieldsMember::Indicator,
         }
     }
 }
@@ -858,6 +900,7 @@ impl From<FieldsMember> for crate::FieldsMember {
             FieldsMember::CanPublish => crate::FieldsMember::CanPublish,
             FieldsMember::JoinedAt => crate::FieldsMember::JoinedAt,
             FieldsMember::VoiceChannel => crate::FieldsMember::VoiceChannel,
+            FieldsMember::Indicator => crate::FieldsMember::Indicator,
         }
     }
 }
@@ -1158,6 +1201,7 @@ impl crate::User {
         };
 
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1198,6 +1242,7 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship,
             id: self.id,
+            indicator,
         }
     }
 
@@ -1233,6 +1278,7 @@ impl crate::User {
         };
 
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1261,12 +1307,14 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship,
             id: self.id,
+            indicator,
         }
     }
 
     /// Convert user object into user model without presence information
     pub async fn into_known_static(self, is_online: bool) -> User {
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1290,11 +1338,13 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship: RelationshipStatus::None, // events client will populate this from cache
             id: self.id,
+            indicator,
         }
     }
 
     pub async fn into_self(self, force_online: bool) -> User {
         let badges = self.get_badges().await;
+        let indicator = self.visible_indicator().await;
 
         User {
             username: self.username,
@@ -1326,6 +1376,7 @@ impl crate::User {
             bot: self.bot.map(|bot| bot.into()),
             relationship: RelationshipStatus::User,
             id: self.id,
+            indicator,
         }
     }
 
@@ -1365,6 +1416,7 @@ impl From<User> for crate::User {
             suspended_until: None,
             last_acknowledged_policy_change: Timestamp::UNIX_EPOCH,
             entitlements: None,
+            indicator: value.indicator,
         }
     }
 }
@@ -1391,6 +1443,7 @@ impl From<crate::PartialUser> for PartialUser {
             relationship: None,
             online: None,
             id: value.id,
+            indicator: value.indicator,
         }
     }
 }
@@ -1405,6 +1458,7 @@ impl From<FieldsUser> for crate::FieldsUser {
             FieldsUser::StatusText => crate::FieldsUser::StatusText,
             FieldsUser::DisplayName => crate::FieldsUser::DisplayName,
             FieldsUser::Pronouns => crate::FieldsUser::Pronouns,
+            FieldsUser::Indicator => crate::FieldsUser::Indicator,
 
             FieldsUser::Internal => crate::FieldsUser::None,
         }
@@ -1421,6 +1475,7 @@ impl From<crate::FieldsUser> for FieldsUser {
             crate::FieldsUser::StatusText => FieldsUser::StatusText,
             crate::FieldsUser::DisplayName => FieldsUser::DisplayName,
             crate::FieldsUser::Pronouns => FieldsUser::Pronouns,
+            crate::FieldsUser::Indicator => FieldsUser::Indicator,
 
             crate::FieldsUser::Suspension => FieldsUser::Internal,
             crate::FieldsUser::None => FieldsUser::Internal,

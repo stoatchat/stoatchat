@@ -83,14 +83,15 @@ pub async fn member_experimental_query(
     });
 
     // Take the first ten and return them
-    let (members, users): (Vec<Member>, Vec<User>) = zipped_vec.into_iter().take(10).unzip();
-    Ok(Json(MemberQueryResponse {
-        members: members.into_iter().map(Into::into).collect(),
-        users: join_all(
-            users
-                .into_iter()
-                .map(|other_user| other_user.into(db, &user)),
-        )
-        .await,
-    }))
+    let (members, users) = join_all(zipped_vec.into_iter().take(10).map(
+        |(member, other_user)| async {
+            let member = member.into_model(&other_user).await;
+            (member, other_user.into(db, &user).await)
+        },
+    ))
+    .await
+    .into_iter()
+    .unzip();
+
+    Ok(Json(MemberQueryResponse { members, users }))
 }

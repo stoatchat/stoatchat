@@ -84,9 +84,32 @@ auto_derived_partial!(
         pub relationship: RelationshipStatus,
         /// Whether this user is currently online
         pub online: bool,
+
+        /// A custom indicator set by the user, if available
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        pub indicator: Option<UserIndicator>,
     },
     "PartialUser"
 );
+
+#[cfg_attr(
+    feature = "serde",
+    derive(serde_repr::Serialize_repr, serde_repr::Deserialize_repr)
+)]
+#[cfg_attr(feature = "schemas", derive(schemars::JsonSchema_repr))]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub enum UserIndicator {
+    Yapping = 0,
+    Fiddling = 1,
+    Generating = 2,
+    Thinking = 3,
+    Pondering = 4,
+    Hollering = 5,
+    Hypothethesising = 6,
+    Gabbing = 7,
+}
 
 auto_derived!(
     /// Optional fields on user object
@@ -98,6 +121,7 @@ auto_derived!(
         ProfileBackground,
         DisplayName,
         Pronouns,
+        Indicator,
 
         /// Internal field, ignore this.
         Internal,
@@ -274,6 +298,9 @@ auto_derived!(
         /// Enum of user flags
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         pub flags: Option<i32>,
+
+        /// The user's custom indicator, if available from entitlements
+        pub indicator: Option<UserIndicator>,
 
         /// Fields to remove from user object
         #[cfg_attr(feature = "serde", serde(default))]

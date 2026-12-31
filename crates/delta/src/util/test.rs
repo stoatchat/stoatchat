@@ -176,7 +176,7 @@ impl TestHarness {
             },
             v0::MessageAuthor::User(&user.clone().into(&self.db, Some(user)).await),
             Some(user.clone().into(&self.db, Some(user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("0".to_string()),
             false,

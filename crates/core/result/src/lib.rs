@@ -254,6 +254,12 @@ pub enum ErrorType {
 
     TotpAlreadyEnabled,
     DisallowedMFAMethod,
+
+    // ? Entitlements
+    MissingEntitlement {
+        /// The missing entitlement ID
+        entitlement: String,
+    },
 }
 
 #[macro_export]

@@ -351,6 +351,7 @@ impl IntoDocumentPath for FieldsMember {
             FieldsMember::CanPublish => Some("can_publish"),
             FieldsMember::CanReceive => Some("can_receive"),
             FieldsMember::VoiceChannel => None,
+            FieldsMember::Indicator => Some("indicator"),
         }
     }
 }

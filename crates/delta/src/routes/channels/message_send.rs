@@ -185,10 +185,10 @@ pub async fn message_send(
         .into_known_static(revolt_presence::is_online(&user.id).await)
         .await;
 
-    let model_member: Option<v0::Member> = query
-        .member_ref()
-        .as_ref()
-        .map(|member| member.clone().into_owned().into());
+    let model_member: Option<v0::Member> = match query.member_ref().as_ref() {
+        Some(member) => Some(member.clone().into_owned().into_model(&user).await),
+        None => None,
+    };
 
     let auto_ack = data.auto_ack;
     let channel_id = channel.id().to_string();
@@ -331,7 +331,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("0".to_string()),
             false,
@@ -373,7 +373,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("1".to_string()),
             false,
@@ -399,6 +399,7 @@ mod test {
             roles: Some(second_member_roles),
             can_publish: None,
             can_receive: None,
+            indicator: None,
         };
         second_member
             .update(&harness.db, partial, vec![])
@@ -424,7 +425,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("2".to_string()),
             false,
@@ -472,7 +473,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("1".to_string()),
             false,
@@ -525,7 +526,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("3".to_string()),
             false,
@@ -564,7 +565,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("4".to_string()),
             false,
@@ -597,7 +598,7 @@ mod test {
             },
             v0::MessageAuthor::User(&user.clone().into(&harness.db, Some(&user)).await),
             Some(user.clone().into(&harness.db, Some(&user)).await),
-            Some(member.clone().into()),
+            Some(member.clone().into_model(&user).await),
             user.limits().await,
             IdempotencyKey::unchecked_from_string("4".to_string()),
             false,
@@ -659,7 +660,7 @@ mod test {
                     .into(&harness.db, Some(&other_user))
                     .await,
             ),
-            Some(other_member.clone().into()),
+            Some(other_member.clone().into_model(&other_user).await),
             other_user.limits().await,
             IdempotencyKey::unchecked_from_string("1".to_string()),
             false,
@@ -706,7 +707,7 @@ mod test {
                     .into(&harness.db, Some(&other_user))
                     .await,
             ),
-            Some(other_member.clone().into()),
+            Some(other_member.clone().into_model(&other_user).await),
             other_user.limits().await,
             IdempotencyKey::unchecked_from_string("1".to_string()),
             false,
@@ -742,6 +743,7 @@ mod test {
                     timeout: None,
                     can_publish: None,
                     can_receive: None,
+                    indicator: None,
                 },
                 vec![],
             )
@@ -778,7 +780,7 @@ mod test {
                     .into(&harness.db, Some(&other_user))
                     .await,
             ),
-            Some(other_member.clone().into()),
+            Some(other_member.clone().into_model(&other_user).await),
             other_user.limits().await,
             IdempotencyKey::unchecked_from_string("1".to_string()),
             false,

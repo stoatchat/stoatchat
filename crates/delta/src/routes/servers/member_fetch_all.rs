@@ -1,6 +1,6 @@
 use revolt_database::{
     util::{permissions::DatabasePermissionQuery, reference::Reference},
-    Database, User,
+    Database, Member, User,
 };
 use revolt_models::v0;
 use revolt_permissions::PermissionQuery;
@@ -24,14 +24,16 @@ pub async fn fetch_all(
         return Err(create_error!(NotFound));
     }
 
-    let mut members = db.fetch_all_members(&server.id).await?;
+    let members = db.fetch_all_members(&server.id).await?;
 
     let user_ids: Vec<String> = members
         .iter()
         .map(|member| member.id.user.clone())
         .collect();
 
-    let mut users = User::fetch_many_ids_as_mutuals(db, &user, &user_ids).await?;
+    let db_users = db.fetch_users(&user_ids).await?;
+    let mut members = Member::into_models(members, &db_users).await;
+    let mut users = User::into_known_many(db_users, &user).await;
 
     // Ensure the lists match up exactly.
     members.sort_by(|a, b| a.id.user.cmp(&b.id.user));
@@ -45,7 +47,7 @@ pub async fn fetch_all(
     }
 
     Ok(Json(v0::AllMemberResponse {
-        members: members.into_iter().map(Into::into).collect(),
+        members,
         users,
     }))
 }
