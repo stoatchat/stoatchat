@@ -233,6 +233,60 @@ mod tests {
     }
 
     #[rocket::async_test]
+    async fn fail_reused_invite() {
+        overwrite_config(|config| config.api.registration.invite_only = true).await;
+
+        let harness = TestHarness::new().await;
+
+        let invite = AccountInvite {
+            id: "reused_invite".to_string(),
+            used: false,
+            claimed_by: None,
+        };
+
+        invite.save(&harness.db).await.unwrap();
+
+        let res = harness
+            .client
+            .post("/auth/account/create")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "email": "fail_reused_invite_1@validemail.com",
+                    "password": "valid password",
+                    "invite": "reused_invite"
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::NoContent);
+        drop(res);
+
+        let res = harness
+            .client
+            .post("/auth/account/create")
+            .header(ContentType::JSON)
+            .body(
+                json!({
+                    "email": "fail_reused_invite_2@validemail.com",
+                    "password": "valid password",
+                    "invite": "reused_invite"
+                })
+                .to_string(),
+            )
+            .dispatch()
+            .await;
+
+        assert_eq!(res.status(), Status::BadRequest);
+        assert!(matches!(
+            res.into_json::<Error>().await.unwrap().error_type,
+            ErrorType::InvalidInvite,
+        ));
+    }
+
+    #[rocket::async_test]
     async fn fail_missing_captcha() {
         overwrite_config(|config| {
             config.api.security.captcha.hcaptcha_key =
