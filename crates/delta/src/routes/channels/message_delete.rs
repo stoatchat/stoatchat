@@ -170,6 +170,38 @@ mod test {
     }
 
     #[rocket::async_test]
+    async fn deleting_message_removes_its_mention() {
+        let harness = TestHarness::new().await;
+        let (_, _, owner) = harness.new_user().await;
+        let (_, session, author) = harness.new_user().await;
+        let (_, _, mentioned) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        let (_, _, message) = harness.new_message(&author, &server, channels).await;
+
+        let other_id = ulid::Ulid::new().to_string();
+        harness
+            .db
+            .add_mention_to_unread(
+                &message.channel,
+                &mentioned.id,
+                &[message.id.clone(), other_id.clone()],
+            )
+            .await
+            .expect("Failed to add mentions");
+
+        let (status, _) = delete_message(&harness, &session.token, &message).await;
+        assert_eq!(status, Status::NoContent);
+
+        let unread = harness
+            .db
+            .fetch_unread(&mentioned.id, &message.channel)
+            .await
+            .expect("Failed to fetch unread")
+            .expect("`ChannelUnread`");
+        assert_eq!(unread.mentions, Some(vec![other_id]));
+    }
+
+    #[rocket::async_test]
     async fn author_cannot_delete_after_leaving_server() {
         let harness = TestHarness::new().await;
         let (_, _, owner) = harness.new_user().await;
