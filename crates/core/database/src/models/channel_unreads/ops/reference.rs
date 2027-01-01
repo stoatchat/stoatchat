@@ -110,6 +110,21 @@ impl AbstractChannelUnreads for ReferenceDb {
         Ok(())
     }
 
+    /// Remove mentions of the given messages from all unreads in a channel.
+    async fn remove_mentions(&self, channel_id: &str, message_ids: &[String]) -> Result<()> {
+        let mut unreads = self.channel_unreads.lock().await;
+
+        for unread in unreads.values_mut() {
+            if unread.id.channel == channel_id
+                && let Some(mentions) = &mut unread.mentions
+            {
+                mentions.retain(|id| !message_ids.contains(id));
+            }
+        }
+
+        Ok(())
+    }
+
     async fn fetch_unread_mentions(&self, user_id: &str) -> Result<Vec<ChannelUnread>> {
         let unreads = self.channel_unreads.lock().await;
         Ok(unreads
