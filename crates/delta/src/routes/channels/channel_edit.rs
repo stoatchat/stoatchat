@@ -51,6 +51,10 @@ pub async fn edit(
         return Ok(Json(channel.into()));
     }
 
+    if data.remove.contains(&v0::FieldsChannel::LastMessageId) {
+        return Err(create_error!(InvalidOperation));
+    }
+
     let remove: Vec<FieldsChannel> = data.remove.iter().cloned().map(Into::into).collect();
 
     if remove.contains(&FieldsChannel::DefaultPermissions) {

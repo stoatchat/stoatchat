@@ -67,3 +67,49 @@ pub async fn bulk_delete_messages(
 
     Ok(EmptyResponse)
 }
+
+#[cfg(test)]
+mod test {
+    use crate::{rocket, util::test::TestHarness};
+    use rocket::http::{ContentType, Header, Status};
+    use serde_json::json;
+
+    #[rocket::async_test]
+    async fn bulk_deleting_messages_removes_their_mentions() {
+        let harness = TestHarness::new().await;
+        let (_, session, owner) = harness.new_user().await;
+        let (_, _, author) = harness.new_user().await;
+        let (_, _, mentioned) = harness.new_user().await;
+        let (server, channels) = harness.new_server(&owner).await;
+        let (_, _, message) = harness.new_message(&author, &server, channels).await;
+
+        let other_id = ulid::Ulid::new().to_string();
+        harness
+            .db
+            .add_mention_to_unread(
+                &message.channel,
+                &mentioned.id,
+                &[message.id.clone(), other_id.clone()],
+            )
+            .await
+            .expect("Failed to add mentions");
+
+        let response = harness
+            .client
+            .delete(format!("/channels/{}/messages/bulk", message.channel))
+            .header(ContentType::JSON)
+            .header(Header::new("x-session-token", session.token.to_string()))
+            .body(json!({ "ids": [message.id] }).to_string())
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::NoContent);
+
+        let unread = harness
+            .db
+            .fetch_unread(&mentioned.id, &message.channel)
+            .await
+            .expect("Failed to fetch unread")
+            .expect("`ChannelUnread`");
+        assert_eq!(unread.mentions, Some(vec![other_id]));
+    }
+}

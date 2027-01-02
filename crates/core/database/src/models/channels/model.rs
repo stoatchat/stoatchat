@@ -162,6 +162,7 @@ auto_derived!(
         DefaultPermissions,
         Voice,
         Slowmode,
+        LastMessageId,
     }
 );
 
@@ -555,6 +556,20 @@ impl Channel {
                 }
                 _ => {}
             },
+            FieldsChannel::LastMessageId => match self {
+                Self::DirectMessage {
+                    last_message_id, ..
+                }
+                | Self::Group {
+                    last_message_id, ..
+                }
+                | Self::TextChannel {
+                    last_message_id, ..
+                } => {
+                    last_message_id.take();
+                }
+                _ => {}
+            },
         }
     }
 
@@ -878,6 +893,7 @@ impl IntoDocumentPath for FieldsChannel {
             FieldsChannel::DefaultPermissions => "default_permissions",
             FieldsChannel::Voice => "voice",
             FieldsChannel::Slowmode => "slowmode",
+            FieldsChannel::LastMessageId => "last_message_id",
         })
     }
 }
