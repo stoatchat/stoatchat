@@ -116,6 +116,21 @@ impl Consumer for MassMessageConsumer {
 
             // KNOWN QUIRK: if you mention @online and role(s), the offline members with the role(s) wont get pinged
             if let Some(ref query) = query {
+                match self.db.fetch_message(&push.message.id).await {
+                    Ok(_) => {}
+                    Err(err) if matches!(err.error_type, revolt_result::ErrorType::NotFound) => {
+                        debug!(
+                            message_id = %push.message.id,
+                            "Message no longer exists, skipping mass mention and push notification"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        revolt_config::capture_error(&err);
+                        error!(error = ?err, "Failed to verify message existence before adding mass mentions");
+                    }
+                }
+
                 let flags = MessageFlagsValue(push.message.flags);
                 if flags.has(MessageFlags::MentionsEveryone) {
                     let mut db_query = self

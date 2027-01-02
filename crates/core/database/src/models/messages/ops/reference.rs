@@ -1,6 +1,6 @@
 use crate::{
-    AppendMessage, FieldsMessage, Message, MessageQuery,
-    PartialMessage, ReferenceDb,
+    AbstractChannelUnreads, AppendMessage, FieldsMessage, Message, MessageQuery, PartialMessage,
+    ReferenceDb,
 };
 use futures::future::try_join_all;
 use indexmap::IndexSet;
@@ -354,11 +354,28 @@ impl AbstractMessages for ReferenceDb {
     }
 
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {
-        let mut messages = self.messages.lock().await;
+        let mut deleted_by_channel: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut messages = self.messages.lock().await;
 
-        messages.retain(|_, message| message.author != user_id);
+            messages.retain(|id, message| {
+                if message.author == user_id {
+                    deleted_by_channel
+                        .entry(message.channel.clone())
+                        .or_default()
+                        .push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         // TODO: remove attachments as well
+
+        for (channel_id, message_ids) in deleted_by_channel {
+            self.remove_mentions(&channel_id, &message_ids).await?;
+        }
 
         Ok(())
     }

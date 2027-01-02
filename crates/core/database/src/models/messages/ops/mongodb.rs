@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use ulid::Ulid;
 
 use crate::{
-    AppendMessage, DocumentId, FieldsMessage, IntoDocumentPath, Message, MessageQuery,
-    MessageTimePeriod, MongoDb, PartialMessage,
+    AbstractChannelUnreads, AppendMessage, DocumentId, FieldsMessage, IntoDocumentPath, Message,
+    MessageQuery, MessageTimePeriod, MongoDb, PartialMessage,
 };
 
 use super::AbstractMessages;
@@ -418,9 +418,48 @@ impl AbstractMessages for MongoDb {
     }
 
     async fn delete_messages_by_user(&self, user_id: &str) -> Result<()> {
-        self.delete_bulk_messages(doc! {
+        let filter = doc! {
             "author": user_id,
-        }).await
+        };
+
+        let pipeline = vec![
+            doc! { "$match": filter.clone() },
+            doc! {
+                "$group": {
+                    "_id": "$channel",
+                    "message_ids": { "$push": "$_id" },
+                }
+            },
+        ];
+
+        #[derive(serde::Deserialize)]
+        struct ChannelMessages {
+            #[serde(rename = "_id")]
+            channel: String,
+            message_ids: Vec<String>,
+        }
+
+        let mut cursor = self
+            .col::<Document>(COL)
+            .aggregate(pipeline)
+            .await
+            .map_err(|_| create_database_error!("aggregate", COL))?
+            .with_type::<ChannelMessages>();
+
+        let mut deleted_by_channel = Vec::new();
+        while let Some(item) = cursor.next().await {
+            if let Ok(entry) = item {
+                deleted_by_channel.push((entry.channel, entry.message_ids));
+            }
+        }
+
+        self.delete_bulk_messages(filter).await?;
+
+        for (channel_id, message_ids) in deleted_by_channel {
+            self.remove_mentions(&channel_id, &message_ids).await?;
+        }
+
+        Ok(())
     }
 }
 

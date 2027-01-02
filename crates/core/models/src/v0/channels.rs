@@ -165,6 +165,7 @@ auto_derived!(
         DefaultPermissions,
         Voice,
         Slowmode,
+        LastMessageId,
     }
 
     /// New webhook information

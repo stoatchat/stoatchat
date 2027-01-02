@@ -1154,6 +1154,8 @@ impl Message {
         }
 
         db.delete_message(&self.id).await?;
+        db.remove_mentions(&self.channel, std::slice::from_ref(&self.id))
+            .await?;
 
         if let Ok(mut channel) = db.fetch_channel(&self.channel).await {
             match &channel {
@@ -1184,6 +1186,14 @@ impl Message {
                             }
                             .p(channel.id().to_string())
                             .await;
+                        } else {
+                            EventV1::ChannelUpdate {
+                                id: channel.id().to_string(),
+                                data: revolt_models::v0::PartialChannel::default(),
+                                clear: vec![revolt_models::v0::FieldsChannel::LastMessageId],
+                            }
+                            .p(channel.id().to_string())
+                            .await;
                         }
                     }
                 }
@@ -1211,6 +1221,7 @@ impl Message {
             .collect::<Vec<String>>();
 
         db.delete_messages(channel, &valid_ids).await?;
+        db.remove_mentions(channel, &valid_ids).await?;
         EventV1::BulkMessageDelete {
             channel: channel.to_string(),
             ids: valid_ids,
@@ -1233,6 +1244,7 @@ impl Message {
 
         for (channel_id, message_ids) in deleted_groups {
             if !message_ids.is_empty() {
+                db.remove_mentions(&channel_id, &message_ids).await?;
                 EventV1::BulkMessageDelete {
                     channel: channel_id.clone(),
                     ids: message_ids,
@@ -1365,5 +1377,95 @@ impl Interactions {
     /// Check if default initialisation of fields
     pub fn is_default(&self) -> bool {
         !self.restrict_reactions && self.reactions.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Message;
+    use crate::{Database, ReferenceDb};
+
+    fn make_message(id: &str, channel: &str, author: &str) -> Message {
+        Message {
+            id: id.to_string(),
+            channel: channel.to_string(),
+            author: author.to_string(),
+            content: Some("hello".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_mentions_clears_only_matching_messages_in_channel() {
+        let db = Database::Reference(ReferenceDb::default());
+        db.add_mention_to_many_unreads(
+            "ch1",
+            &["u1".to_string(), "u2".to_string()],
+            &["m1".to_string(), "m2".to_string()],
+        )
+        .await
+        .unwrap();
+        db.add_mention_to_unread("ch2", "u1", &["m1".to_string()])
+            .await
+            .unwrap();
+
+        db.remove_mentions("ch1", &["m1".to_string()]).await.unwrap();
+
+        assert_eq!(
+            db.fetch_unread("u1", "ch1")
+                .await
+                .unwrap()
+                .and_then(|u| u.mentions),
+            Some(vec!["m2".to_string()])
+        );
+        assert_eq!(
+            db.fetch_unread("u2", "ch1")
+                .await
+                .unwrap()
+                .and_then(|u| u.mentions),
+            Some(vec!["m2".to_string()])
+        );
+        assert_eq!(
+            db.fetch_unread("u1", "ch2")
+                .await
+                .unwrap()
+                .and_then(|u| u.mentions),
+            Some(vec!["m1".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_messages_by_user_removes_mentions() {
+        let db = Database::Reference(ReferenceDb::default());
+        let m1 = make_message("m1", "ch1", "a1");
+        let m2 = make_message("m2", "ch1", "a2");
+        let m3 = make_message("m3", "ch2", "a1");
+        db.insert_message(&m1).await.unwrap();
+        db.insert_message(&m2).await.unwrap();
+        db.insert_message(&m3).await.unwrap();
+
+        db.add_mention_to_unread("ch1", "b1", &["m1".to_string(), "m2".to_string()])
+            .await
+            .unwrap();
+        db.add_mention_to_unread("ch2", "b1", &["m3".to_string()])
+            .await
+            .unwrap();
+
+        db.delete_messages_by_user("a1").await.unwrap();
+
+        assert_eq!(
+            db.fetch_unread("b1", "ch1")
+                .await
+                .unwrap()
+                .and_then(|u| u.mentions),
+            Some(vec!["m2".to_string()])
+        );
+        assert_eq!(
+            db.fetch_unread("b1", "ch2")
+                .await
+                .unwrap()
+                .and_then(|u| u.mentions),
+            Some(vec![])
+        );
     }
 }

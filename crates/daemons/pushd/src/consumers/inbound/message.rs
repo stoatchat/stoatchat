@@ -170,6 +170,22 @@ impl Consumer for MessageConsumer {
 
         context.add("recipients.count", recipients.len() as i64);
 
+        match self.db.fetch_message(&message.id).await {
+            Ok(_) => {}
+            Err(err) if matches!(err.error_type, revolt_result::ErrorType::NotFound) => {
+                context.add("push.dropped", "message_deleted");
+                debug!(
+                    message_id = %message.id,
+                    "Message no longer exists, skipping mentions and push notification"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                revolt_config::capture_error(&err);
+                error!(error = ?err, "Failed to verify message existence before adding mentions");
+            }
+        }
+
         if !recipients.is_empty()
             && let Err(err) = self
                 .db
